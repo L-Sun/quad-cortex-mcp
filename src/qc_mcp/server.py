@@ -1,0 +1,2229 @@
+"""MCP server exposing Quad Cortex control over its USB-HID / Protobuf protocol.
+
+Capabilities: read/write live presets (4x8 grid, per-lane input/output blocks,
+splitters/mixers, params, scenes A-H, stomps, expression pedals); read hardware
+I/O settings, tempo, meters, and CPU load; switch presets, scenes, and performance
+modes; search the built-in device catalog and on-device directory (presets, neural
+captures, IRs); run protocol read-back verification and closed-loop USB 5/6 reamp
+loudness & acoustic tone analysis.
+
+Connection modes (auto-detected in _conn):
+  - bridge: instrumented Cortex Control is running (interceptor/run-bridge.sh) and
+    this server shares its live session over FIFOs (or a shared handle on Windows).
+  - direct: exclusive USB-HID access (requires Cortex Control to be closed).
+    Set QC_BRIDGE=0 to force direct mode.
+"""
+from __future__ import annotations
+import os
+import sys
+import threading
+
+try:                                    # mcp >= 2 renamed FastMCP -> MCPServer
+    from mcp.server.mcpserver import MCPServer as _Server
+except ImportError:                     # mcp 1.x
+    from mcp.server.fastmcp import FastMCP as _Server
+
+from . import protocol as P
+from . import catalog
+from . import backend
+from .transport import QuadCortex, QCError
+
+#: Why running alongside Cortex Control isn't on offer here. macOS shares the
+#: app's session through a DYLD interposer, Windows opens a second non-exclusive
+#: handle; other platforms have neither.
+_NO_BRIDGE = (f"running alongside Cortex Control isn't supported on "
+              f"{backend.platform_name()}. Use mode='direct' with the app closed.")
+
+mcp = _Server("quad-cortex", instructions="""Controls a Neural DSP Quad Cortex
+(guitar amp modeler) over its internal USB protocol. Core workflow for building:
+
+1. connect() — asks bridge vs direct when ambiguous; bridge self-launches the app.
+2. SLOT SAFETY: never build over a named preset. If the currently open slot is
+   empty ("Unsaved") use IT (the user chose it); else list_empty_slots + recall.
+3. Build: find_devices for hashes -> build_preset (topology+params in one spec)
+   -> ALWAYS verify with get_current_preset (routing/split_points) + cpu_load
+   (<~85%; delete, don't bypass, to save CPU).
+4. Scenes A-H = per-block param/bypass snapshots. set_block_bypass(scenes=[...])
+   for drives/amps (NO-OP on delays — scene the delay MIX instead). Vary AMP
+   params per scene too (gain/master/EQ) via set_parameter_scenes. Label scenes
+   with set_preset_meta.
+5. Stereo multi-amp: pan branch lanes with set_lane_output (~0.3/0.7), drop lane
+   volumes ~0.5 so the parallel sum doesn't clip.
+6. Save: save_preset / save_preset_as (File CREATE; guarded against clobbering).
+   A success string is not proof — verify via current_preset_position + read.
+7. CorOS 4.1+ only: load_device_preset(row, col, name) drops a whole dialled-in
+   knob set onto a block (list_device_presets to see them) — a fast first pass
+   before fine-tuning; save_device_preset stores one back. device_info reports
+   firmware + which features this unit has; 4.1 tools say "needs CorOS 4.1" on
+   older firmware instead of no-op'ing.
+8. Footswitches: assign_stomp(row, col, 'A'-'H') binds a block to a stomp switch
+   (unassign_stomp removes it). Pair stomps with scenes for players in Hybrid
+   mode — scenes carry the tone, stomps toggle drives/boosts/delays.
+9. GLOBAL settings (affect every preset, not just the open one):
+   list_settings_presets / load_settings_preset cover Global EQ and I/O Settings;
+   set_io_port sets input level/impedance/type and output level/mute. Treat as
+   destructive — an I/O preset rewrites the user's hardware input setup and
+   needs confirm=True; keep the `previous` snapshot it returns, since that is
+   the only way back. get_tempo reads preset tempo + external MIDI-clock BPM.
+   Ask before changing anything global; it is not undone by reloading a preset.""")
+
+_qc = None
+_lock = threading.Lock()
+
+
+def _conn():
+    global _qc
+    with _lock:
+        if _qc is None:
+            # Auto-detect: if the instrumented Cortex Control is running (bridge
+            # FIFOs present), share its session so both run at once; otherwise
+            # seize the device directly. QC_BRIDGE=0 forces direct mode.
+            share = os.environ.get("QC_SHARE") == "1"
+            bridge = (not share and _bridge_endpoints()
+                      and os.environ.get("QC_BRIDGE") != "0")
+            try:
+                _qc = QuadCortex(bridge=bridge, share=share).open(handshake=True)
+            except Exception:
+                if bridge or share:   # app not really there — fall back to seizing
+                    _qc = QuadCortex(bridge=False).open(handshake=True)
+                else:
+                    raise
+        return _qc
+
+
+def _disconnect():
+    global _qc
+    with _lock:
+        if _qc is not None:
+            _qc.close()
+            _qc = None
+
+
+def _repo_root():
+    return os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+
+
+def _app_running(pattern):
+    """Is a process whose name/command line contains `pattern` alive?"""
+    import subprocess
+    if sys.platform == "win32":
+        # No pgrep: match the pattern against tasklist's image names, loosely,
+        # so "Cortex Control.exe" and "CortexControl.exe" both hit.
+        try:
+            out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"],
+                                 capture_output=True, text=True).stdout
+        except OSError:
+            return False
+        needle = pattern.lower().replace(" ", "").removesuffix(".app")
+        return any(needle in line.lower().replace(" ", "") for line in out.splitlines())
+    return subprocess.run(["pgrep", "-f", pattern], capture_output=True).returncode == 0
+
+
+def _cortex_running():
+    """Is the stock Cortex Control (which holds the HID device) running?"""
+    return _app_running("Cortex Control.app" if sys.platform != "win32"
+                        else "Cortex Control.exe")
+
+
+def _bridge_endpoints():
+    """Has an interposer published its two endpoints? (False where bridge mode
+    can't run at all.) FIFOs on macOS; named pipes on Windows, which don't answer
+    os.path.exists reliably, so list the pipe filesystem instead."""
+    if not backend.bridge_supported():
+        return False
+    inject, out = backend.BRIDGE_ENDPOINTS[sys.platform]
+    if sys.platform == "win32":
+        try:
+            live = set(os.listdir(r"\\.\pipe"))
+        except OSError:
+            return False
+        return {inject.rsplit("\\", 1)[-1], out.rsplit("\\", 1)[-1]} <= live
+    return os.path.exists(inject) and os.path.exists(out)
+
+
+def _bridge_running():
+    """Bridge is usable = FIFOs exist AND the instrumented app is alive (the FIFOs
+    are plain filesystem objects and outlive the app — existence alone lies)."""
+    # Windows needs no interposer: the precondition is just that the app is up,
+    # since we then open our own shared handle beside it.
+    if sys.platform == "win32":
+        return _cortex_running()
+    return _bridge_endpoints() and _app_running("CortexControl-instrumented")
+
+
+def _quit_cortex():
+    """Ask Cortex Control to quit so direct mode can seize the device."""
+    import subprocess, time
+    if sys.platform == "win32":
+        # /IM matches the image name; try both spellings the installer has used.
+        for image in ("Cortex Control.exe", "CortexControl.exe"):
+            subprocess.run(["taskkill", "/IM", image], capture_output=True)
+    else:
+        subprocess.run(["osascript", "-e", 'quit app "Cortex Control"'],
+                       capture_output=True)
+    time.sleep(3)
+
+
+def _launch_bridge(timeout_s=45):
+    """Start interceptor/run-bridge.sh (instrumented Cortex Control with the FIFO
+    bridge) detached, and wait until the bridge is up."""
+    import subprocess, time
+    if not backend.bridge_supported():
+        return _NO_BRIDGE
+    if sys.platform == "win32":
+        # Nothing to instrument: start the stock app, then open our own handle.
+        app = r"C:\Program Files\Neural DSP\Cortex Control\Cortex Control.exe"
+        if not os.path.exists(app):
+            return f"Cortex Control not found at {app}"
+        cmd = [app]
+        kwargs = {"creationflags": 0x00000008}      # DETACHED_PROCESS
+    else:
+        script = os.path.join(_repo_root(), "interceptor", "run-bridge.sh")
+        if not os.path.exists(script):
+            return f"run-bridge.sh not found at {script}"
+        cmd = [script]
+        kwargs = {"start_new_session": True}
+    subprocess.Popen(cmd, cwd=_repo_root(),
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs)
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        if _bridge_running():
+            time.sleep(12)  # boot storm: the app pulls the whole catalog on start —
+            # …and "the app is alive" is not the same as "the FIFO will open".
+            # Returning on the process check alone hands the caller a bridge that
+            # then fails with "could not open inject FIFO", which reads like a
+            # missing app rather than a race. Prove it before saying yes.
+            if _bridge_openable(deadline):
+                return None
+            continue
+        time.sleep(1)
+    return f"bridge did not come up within {timeout_s}s (device plugged in?)"
+
+
+def _bridge_openable(deadline, path="/tmp/qc_inject"):
+    """Can the inject FIFO actually be opened? Retries until `deadline`."""
+    import time
+    while time.time() < deadline:
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError:
+            time.sleep(0.5)           # ENXIO: nobody is reading it yet
+            continue
+        os.close(fd)
+        return True
+    return False
+
+
+def _fields(msg):
+    """Set fields of a protobuf message as a JSON-safe dict (bytes -> hex)."""
+    out = {}
+    for f, value in msg.ListFields():
+        if isinstance(value, bytes):
+            value = value.hex()
+        out[f.name] = value
+    return out
+
+
+def _preset_summary(bp):
+    chains = []
+    for ch in bp.chains:
+        blocks = []
+        for i, m in enumerate(ch.models):
+            if m.hash == 0:
+                continue
+            info = catalog.lookup(m.hash) or {}
+            cparams = info.get("params", [])
+            params = {}
+            expr = {}
+            for pos, p in enumerate(m.params):   # param index == array position
+                if pos >= len(cparams):
+                    continue
+                if p.expression:
+                    expr[cparams[pos]["name"]] = {1: "Exp1 (CC#1)",
+                                                  2: "Exp2 (CC#2)"}.get(p.expression, p.expression)
+                if not p.param_values:
+                    continue
+                nv = p.param_values[0].float_value
+                params[cparams[pos]["name"]] = round(catalog.to_display(m.hash, pos, nv), 3)
+            b = {"slot": i, "model_hash": m.hash,
+                 "name": info.get("name", f"unknown#{m.hash}"),
+                 "category": info.get("category"),
+                 "based_on": info.get("tm", ""),
+                 "params": params}
+            if expr:
+                b["expression"] = expr   # param name -> assigned expression pedal
+            blocks.append(b)
+        def lane_ctrl(models):
+            for m in models:
+                if not m.hash:
+                    continue
+                info = catalog.lookup(m.hash) or {}
+                cps = info.get("params", [])
+                vals = {}
+                for pos, p in enumerate(m.params):
+                    if p.param_values and pos < len(cps):
+                        nv = p.param_values[0].float_value
+                        vals[cps[pos]["name"]] = round(catalog.to_display(m.hash, pos, nv), 3)
+                return {"name": info.get("name"), "params": vals}
+            return None
+        split_points = [[s.split, s.mix] for s in ch.split_control_points
+                        if (s.split, s.mix) != (-1, -1)]
+        chains.append({"row": ch.row, "in_port": ch.in_portid,
+                       "out_port": ch.out_portid,
+                       "split_points": split_points, "blocks": blocks,
+                       "input_block": lane_ctrl(ch.input_control),
+                       "output_block": lane_ctrl(ch.output_control)})
+    stomps = [{"footswitch": "ABCDEFGH"[a.stomp_index] if a.stomp_index < 8
+                              else a.stomp_index,
+               "row": a.row, "column": a.column,
+               "momentary": bool(dict(bp.stomp_is_momentary).get(a.stomp_index))}
+              for a in bp.stomp_mode_assignments]
+    return {"name": bp.name, "tempo": bp.tempo, "default_scene": bp.default_scene,
+            "scene_labels": [s for s in bp.scene_labels],
+            "stomp_assignments": stomps,
+            "num_chains": len(bp.chains), "chains": chains}
+
+
+@mcp.tool()
+def connect(mode: str = "auto", quit_app: bool = False) -> dict:
+    """Connect to the Quad Cortex. mode:
+      * 'auto' (default) — if the bridge (instrumented Cortex Control) is running,
+        join it. Otherwise DON'T guess: returns the available modes as a question —
+        relay the choice to the user, then call connect(mode=...) with their answer.
+        Where bridge mode doesn't exist (Windows) there is nothing to ask, so
+        'auto' goes straight to direct.
+      * 'bridge' — run alongside Cortex Control, both controlling the device.
+        Starts the app itself if it isn't up. Verified on both platforms; the
+        mechanism differs:
+          macOS   launches interceptor/run-bridge.sh (an instrumented copy) and
+                  shares the app's own session through the DYLD interposer,
+                  because IOKit gives the device to one owner. ~20s cold start.
+          Windows opens a second NON-exclusive handle beside the stock app. The
+                  HID stack copies input reports to every handle and takes output
+                  reports from ours, so no interposer is involved.
+      * 'direct' — exclusive USB-HID, on macOS and Windows alike. If any Cortex
+        Control is running it holds the device: refuses unless quit_app=True
+        (then quits the app first).
+    """
+    global _qc
+    if _qc is not None:
+        return {"status": f"already connected ({'bridge' if _qc.bridge else 'direct'} mode)"}
+    if mode == "auto":
+        if _bridge_running():
+            mode = "bridge"
+        elif not backend.bridge_supported():
+            mode = "direct"               # only one mode here — nothing to ask
+        else:
+            return {"question": "How should I connect to the Quad Cortex?",
+                    "options": {
+                        "bridge": "I launch the instrumented Cortex Control myself; "
+                                  "the app and MCP then share the device (recommended "
+                                  "— GUI verification works too). ~20s cold start.",
+                        "direct": "Exclusive USB-HID, no app running. Faster, but no "
+                                  "Cortex Control GUI alongside."},
+                    "next": "Ask the user, then call connect(mode='bridge') or "
+                            "connect(mode='direct')."}
+    if mode == "bridge":
+        if not backend.bridge_supported():
+            return {"error": _NO_BRIDGE}
+        os.environ.pop("QC_BRIDGE", None)   # undo a prior direct-mode override
+        if not _bridge_running():
+            err = _launch_bridge()
+            if err:
+                return {"error": err}
+        if sys.platform == "win32":
+            os.environ["QC_SHARE"] = "1"    # alongside the app = a shared handle
+    elif mode == "direct":
+        if _bridge_running() or _cortex_running():
+            if not quit_app:
+                alt = (" or use mode='bridge' to share its session."
+                       if backend.bridge_supported() else ".")
+                return {"error": "Cortex Control is running and holds the device. "
+                                 "Pass quit_app=True to quit it and connect direct"
+                                 + alt}
+            _quit_cortex()
+        os.environ.pop("QC_SHARE", None)
+        os.environ["QC_BRIDGE"] = "0"     # _conn() honors this: force direct
+    else:
+        return {"error": f"unknown mode {mode!r} — use 'auto', 'bridge' or 'direct'."}
+    try:
+        qc = _conn()
+        qc.read_state("Version")
+        name = f" [{qc.custom_name}]" if qc.custom_name else ""
+        riding = qc.shared and getattr(qc, "riding", False)
+        if qc.shared:
+            # A shared handle either rides the app's live session (no handshake
+            # of our own - ours would knock the app off the device) or, with the
+            # app shut, runs its own.
+            how = ("shared handle, riding Cortex Control's session" if riding
+                   else "shared handle, own session (Cortex Control not connected)")
+        else:
+            how = "interposer" if qc.bridge else "exclusive"
+        out = {"status": f"Connected ({mode}, {how}). CorOS {qc.firmware or '?'}"
+                         f"{name}, protocol generation {qc.protocol_version}."}
+        if riding:
+            # Two independent writers on one HID endpoint. Single-report messages
+            # (~97% of the app's traffic, and most of ours) are atomic, but a
+            # multi-report message from each side can interleave and corrupt both.
+            out["caution"] = (
+                "Sharing the device with a running Cortex Control. Reads and "
+                "writes both work, but the two of you are independent writers on "
+                "one endpoint: a multi-report message from each side can "
+                "interleave (~97% of the app's traffic is single-report, so this "
+                "is narrow but real). For preset building/saving, prefer "
+                "connect(mode='direct', quit_app=True). If Cortex Control quits, "
+                "its heartbeat goes with it: disconnect() then connect() again.")
+        return out
+    except QCError as e:
+        return {"error": f"Connect failed: {e}"}
+
+
+@mcp.tool()
+def disconnect() -> str:
+    """Disconnect from the Quad Cortex (releases the HID device so Cortex
+    Control can use it again)."""
+    _disconnect()
+    return "Disconnected."
+
+
+@mcp.tool()
+def device_info() -> dict:
+    """Firmware, device identity, and which protocol features this unit supports.
+
+    `firmware` is the CorOS version (the device reports it in the oddly-named
+    `zenos_git_hash`); `protocol_generation` is the wire schema the MCP picked
+    for it, and `features` lists the version-gated capabilities. Read-only."""
+    qc = _conn()
+    v = qc.read_state("Version")
+    info = _fields(v)
+    info.update({
+        "firmware": qc.firmware or info.get("zenos_git_hash", "?"),
+        "device_name": qc.custom_name or "",
+        "device_type": qc.device_type or "",
+        "protocol_generation": qc.protocol_version,
+        "protocol_generation_verified": getattr(qc, "protocol_version_verified", True),
+        "features": {name: P.supports(name) for name in sorted(P.FEATURES)},
+    })
+    return info
+
+
+@mcp.tool()
+def get_current_preset() -> dict:
+    """Read the currently loaded preset and its full signal chain (blocks, grid
+    positions, and tweaked parameters) directly from the device — the same full
+    state Cortex Control loads on boot. Read-only."""
+    qc = _conn()
+    bp = qc.get_current_preset()
+    if bp is None:
+        return {"note": "no preset returned; device may be mid-load — retry."}
+    return _preset_summary(bp)
+
+
+@mcp.tool()
+def recall_preset(position: int, setlist_key: str = "", is_factory: bool = False,
+                  capture_seconds: float = 3.0) -> dict:
+    """WRITE: load a preset by setlist position (0-based). Changes the active
+    preset on the device. setlist_key defaults to the CURRENT folder — the device
+    REQUIRES folder_key on SetlistPosition UPDATE (a folderless recall is silently
+    refused: it answers with the unchanged position). Verifies the recall landed."""
+    qc = _conn()
+    if not setlist_key and not is_factory:
+        cur = qc.get_setlist_position() or {}
+        setlist_key = cur.get("folder_key") or "/media/p4/Presets/My Presets"
+    cls = P.message_class("SetlistPosition")
+    m = cls(action=P.ACTION["UPDATE"], request_id=qc.next_request_id(),
+            position=position, is_factory=is_factory)
+    if setlist_key:
+        m.folder_key = setlist_key
+    qc.send("SetlistPosition", m)
+    import time
+    out = {"recalled_position": position}
+    deadline = time.time() + capture_seconds
+    while time.time() < deadline:
+        qc._collect(0.2)
+        for cmd, obj, raw, pb in list(qc._pending):
+            if cmd == P.NAME_TO_CMD["RecallPreset"] and obj is not None \
+                    and obj.HasField("preset"):
+                out["preset"] = _preset_summary(obj.preset)
+                deadline = 0
+    # the device echoes SetlistPosition with the ACTUAL position — verify it moved
+    now = qc.get_setlist_position() or {}
+    if now.get("position") is not None and now["position"] != position:
+        return {"error": f"device refused the recall (still at position "
+                         f"{now['position']}) — check setlist_key/position.",
+                "requested": position, "actual": now}
+    return out
+
+
+@mcp.tool()
+def set_master_volume(volume: float, engaged: bool = True) -> str:
+    """WRITE: set the device's master output volume, 0.0-1.0.
+
+    This is the physical big knob, not a preset value — it is global, survives
+    preset changes, and is not saved into a preset. `engaged=False` releases the
+    knob without changing the level."""
+    qc = _conn()
+    m = P.message_class("MasterVolume")(action=P.ACTION["UPDATE"],
+                                        request_id=qc.next_request_id(),
+                                        volume=float(volume), engaged=engaged)
+    qc.send("MasterVolume", m)
+    return f"Master volume set to {volume}."
+
+
+@mcp.tool()
+def cpu_load(detail: bool = True) -> dict:
+    """Read the current DSP load. Returns {total_percent} plus, when detail=True, a
+    per-block and per-core breakdown: the QC has two DSP cores and assigns each block
+    to one (reporting a per-block cost + is_on_core2 flag), balancing to keep the
+    busier core under ~90%. Heaviest blocks are amps/captures (~0.5-0.6) and stereo
+    reverbs; cabs ~0.18; drives/comp ~0.08-0.16. To LOWER CPU you must DELETE blocks —
+    bypassing/disabling does NOT free CPU. Duplicating a block across parallel lanes
+    multiplies its cost. Global EQ + Input Gate live on the shared core and auto-
+    disable on overload. Read-only. See docs/CPU.md and the optimize-preset-cpu skill."""
+    qc = _conn()
+    import time
+    want = P.NAME_TO_CMD["CPULoad"]
+    # CPULoad is streamed continuously, so the buffer holds stale ones — drop any
+    # already queued, then take the LATEST fresh message (reflects the current grid).
+    qc._pending = [t for t in qc._pending if t[0] != want]
+    msg = None
+    deadline = time.time() + 2.0
+    while time.time() < deadline:
+        qc._collect(0.25)
+        fresh = [obj for cmd, obj, raw, pb in qc._pending if cmd == want and obj is not None]
+        qc._pending = [t for t in qc._pending if t[0] != want]
+        if fresh:
+            msg = fresh[-1]
+            break
+    if msg is None:
+        return {"note": "no CPULoad update captured"}
+    out = {"total_percent": round(msg.cpu_total_load, 1)}
+    if not detail:
+        return out
+    names = {}
+    try:                                        # label blocks by name (best-effort)
+        bp = qc.get_current_preset(timeout_ms=3000)
+        if bp:
+            for ridx, ch in enumerate(bp.chains):
+                for cidx, m in enumerate(ch.models):   # array index == physical column
+                    if m.hash:
+                        names[(ridx, cidx)] = catalog.name_of(m.hash).split(" [")[0]
+    except Exception:
+        pass
+    blocks = []
+    by_core = {"core1": 0.0, "core2": 0.0}
+    for ridx, ch in enumerate(msg.chains):
+        for cidx, col in enumerate(ch.columns):
+            load = round(getattr(col, "cpu_load", 0.0), 4)
+            if load <= 0:
+                continue
+            on2 = bool(getattr(col, "is_on_core2", False))
+            by_core["core2" if on2 else "core1"] += load
+            blocks.append({"row": ridx, "col": cidx, "cpu": load,
+                           "core": 2 if on2 else 1, "name": names.get((ridx, cidx), "")})
+    blocks.sort(key=lambda b: -b["cpu"])
+    out["by_core_weight"] = {k: round(v, 3) for k, v in by_core.items()}
+    out["blocks"] = blocks
+    out["hint"] = ("Delete (not bypass) blocks to cut CPU; dedupe blocks repeated "
+                   "across parallel lanes; prefer mono (M) over stereo (ST).")
+    return out
+
+
+# IOMeter port fields, grouped as the hardware presents them. Each entry is
+# (label, level field, limiter field or None). The headphones carry a SINGLE
+# `hp_limiter_active` flag for both channels, not one per channel.
+_METER_PORTS = [
+    ("input_1", "input_1", None), ("input_2", "input_2", None),
+    ("return_1", "return_1", None), ("return_2", "return_2", None),
+    ("xlr_1", "xlr_1", "xlr_1_limiter"), ("xlr_2", "xlr_2", "xlr_2_limiter"),
+    ("out_3", "out_3", "out_3_limiter"), ("out_4", "out_4", "out_4_limiter"),
+    ("send_1", "send_1", None), ("send_2", "send_2", None),
+    ("hp_l", "hp_l", None), ("hp_r", "hp_r", None),
+]
+# The grid-side taps, i.e. what the preset feeds each output before the output stage.
+_METER_GRID = ["grid_xlr_1", "grid_xlr_2", "grid_out_3", "grid_out_4",
+               "grid_send_1", "grid_send_2"]
+_METER_USB_OUT = ["usb_output_%d%s" % (n, s) for n in (1, 2, 3, 4) for s in ("l", "r")]
+_METER_USB_IN = ["usb_input_%d%s" % (n, s) for n in (1, 2, 3, 4) for s in ("l", "r")]
+
+# IOMeter reports LINEAR AMPLITUDE 0..1, not dB; convert with 20*log10 onto
+# the -40..+12 dB scale used by the QC's OUT LEVEL readout.
+METER_FLOOR_DB = -40.0
+METER_CEIL_DB = 12.0
+
+
+def _meter_db(level):
+    """Linear amplitude -> dB on the device's own -40..+12 scale."""
+    import math
+    if level is None or level <= 0:
+        return None
+    return round(max(METER_FLOOR_DB, 20.0 * math.log10(float(level))), 1)
+
+
+@mcp.tool()
+def output_meter(hold_s: float = 1.0, detail: bool = False) -> dict:
+    """READ the device's live output meters (IOMeter telemetry) over a hold window.
+
+    Returns per-port {peak, last} plus the per-output LIMITER flags — the reliable way
+    to answer "is signal reaching the outputs?" and "is this preset clipping?" without
+    guessing from the grid. Ports: input_1/2, return_1/2, xlr_1/2, out_3/4, send_1/2,
+    hp_l/hp_r; detail=True adds the grid-side taps and all USB channels.
+
+    `hold_s` is a peak-hold window: the device streams these continuously, so a longer
+    hold catches transients a single sample would miss. Play while it runs.
+
+    Levels come back both as the raw linear amplitude the device sends (0..1) and as dB
+    on the -40..+12 scale the QC's own OUT LEVEL readout uses. See docs/METERS.md."""
+    qc = _conn()
+    msgs = qc.latest_broadcast("IOMeter", hold_s=hold_s)
+    if not msgs:
+        # IOMeter is not in the handshake's subscribe list, so a session that never
+        # asked gets nothing. Cortex Control sends this CREATE on connect; do the
+        # same and listen again rather than reporting a dead meter.
+        try:
+            m = P.message_class("IOMeter")()
+            m.action = P.ACTION["CREATE"]
+            m.request_id = qc.next_request_id()
+            qc.send("IOMeter", m)
+        except Exception as e:                                # noqa: BLE001
+            return {"note": "no IOMeter update captured",
+                    "hint": "could not subscribe to the meter stream: %s" % e}
+        msgs = qc.latest_broadcast("IOMeter", hold_s=max(hold_s, 1.5))
+    if not msgs:
+        return {"note": "no IOMeter update captured",
+                "subscribed": True,
+                "hint": ("Subscribed and still nothing. The QC only sends meter frames "
+                         "while audio is actually moving — a silent rig produces none, "
+                         "so treat this as a resting state and play something. If it "
+                         "persists while playing, the session may be stale: "
+                         "disconnect() then connect().")}
+
+    def fold(field):
+        vals = [float(getattr(m, field, 0.0) or 0.0) for m in msgs]
+        pk = max(vals)
+        return {"peak": round(pk, 5), "last": round(vals[-1], 5),
+                "peak_db": _meter_db(pk), "last_db": _meter_db(vals[-1])}
+
+    ports = {label: fold(lvl) for label, lvl, _lim in _METER_PORTS}
+    limiters = {}
+    for label, _lvl, lim in _METER_PORTS:
+        if lim:
+            limiters[label] = any(bool(getattr(m, lim, 0.0)) for m in msgs)
+    limiters["hp"] = any(bool(getattr(m, "hp_limiter_active", False)) for m in msgs)
+
+    out = {"samples": len(msgs), "hold_s": hold_s, "ports": ports,
+           "limiters": limiters, "any_limiting": any(limiters.values()),
+           "scale": {"raw": "linear amplitude 0..1", "db_floor": METER_FLOOR_DB,
+                     "db_ceiling": METER_CEIL_DB}}
+    if detail:
+        out["grid"] = {f: fold(f) for f in _METER_GRID}
+        out["usb_out"] = {f: fold(f) for f in _METER_USB_OUT}
+        out["usb_in"] = {f: fold(f) for f in _METER_USB_IN}
+    return out
+
+
+# ---------------------------------------------------------------- audio tools ----
+# All of these need the optional audio extra: pip install -e '.[audio]'
+def _audio_err(e):
+    return {"error": str(e),
+            "hint": "install the audio extra:  pip install -e '.[audio]'"}
+
+
+@mcp.tool()
+def audio_devices() -> dict:
+    """LIST the Mac's CoreAudio devices and flag the Quad Cortex.
+
+    The QC enumerates as 8 in / 8 out at a fixed 48 kHz. Device indices move as other
+    interfaces come and go, so everything else here resolves the device BY NAME."""
+    try:
+        from . import audio_io
+        devs = audio_io.list_devices()
+    except Exception as e:
+        return _audio_err(e)
+    qc = [d for d in devs if d["is_quad_cortex"]]
+    out = {"devices": devs, "quad_cortex": qc[0] if qc else None}
+    if not qc:
+        out["hint"] = "No Quad Cortex found — connect it over USB."
+    return out
+
+
+@mcp.tool()
+def sample_arm(threshold_dbfs: float = -40.0, max_seconds: float = 30.0,
+               silence_seconds: float = 1.5) -> dict:
+    """ARM the reference-riff recorder — a looper pedal for the measurement stimulus.
+
+    Records the DRY DI (host USB inputs 1/2), so the riff is the raw instrument, not
+    something already coloured by a preset. Recording AUTO-STARTS on the first note
+    above `threshold_dbfs` and AUTO-STOPS after `silence_seconds` of quiet (or at
+    `max_seconds`, or on sample_stop). Returns immediately; poll sample_status.
+
+    Record once per guitar/pickup setting — the sample is reused for every preset, and
+    that is what makes the loudness comparisons between presets valid."""
+    try:
+        from . import audio_io
+        return audio_io.sampler().arm(threshold_dbfs=threshold_dbfs,
+                                      max_seconds=max_seconds,
+                                      silence_seconds=silence_seconds)
+    except Exception as e:
+        return _audio_err(e)
+
+
+@mcp.tool()
+def sample_status() -> dict:
+    """POLL the reference recorder: state (idle/armed/recording/done), seconds captured
+    and a live input level in dBFS. Use it to tell the player when to start."""
+    try:
+        from . import audio_io
+        return audio_io.sampler().status()
+    except Exception as e:
+        return _audio_err(e)
+
+
+@mcp.tool()
+def sample_stop(path: str = "") -> dict:
+    """STOP the reference recording (the pedal's second press), trim the silence off
+    both ends with short fades, save 24-bit/48 kHz WAV, and report duration, peak and
+    LUFS. Defaults to ~/.qc-mcp/reference_di.wav."""
+    try:
+        from . import audio_io
+        return audio_io.sampler().stop(path=path or None)
+    except Exception as e:
+        return _audio_err(e)
+
+
+@mcp.tool()
+def sample_discard() -> dict:
+    """DISCARD the current take and return to idle (the recorder's undo)."""
+    try:
+        from . import audio_io
+        return audio_io.sampler().discard()
+    except Exception as e:
+        return _audio_err(e)
+
+
+@mcp.tool()
+def measure_loudness(seconds: float = 6.0, channels: list = None,
+                     perceived: bool = False) -> dict:
+    """MEASURE what the device is putting out: integrated LUFS (BS.1770), short-term
+    LUFS, true peak (dBTP), RMS and sample peak. `perceived=True` adds ISO 532-1
+    Zwicker N5/N50 in relative sones — closer to the ear for dense high-gain tones, but
+    it costs roughly 0.9x realtime, so leave it off for routine measurements.
+
+    Captures host USB inputs 5/6 by default: those come from dedicated Grid USB output
+    blocks, so the reading is free of the analog output stage and master volume. Host
+    inputs 3/4 follow the analog outputs and would fold master volume into the number.
+    Route the lane you want to measure to USB 5/6 (out_portid=14) first.
+
+    A capture that is digital silence is reported as such with an error — on macOS a
+    DENIED microphone permission returns silence rather than failing, and that must
+    never be mistaken for a quiet preset."""
+    try:
+        from . import audio_io, loudness
+        chans = tuple(channels) if channels else audio_io.DEFAULT_MEASURE_CHANNELS
+        data, rate = audio_io.record(seconds, channels=chans)
+        out = loudness.analyze(data, rate, perceived=perceived)
+        out["channels_recorded"] = list(chans)
+        if out.get("silent") and all(c >= 5 for c in chans):
+            # 5-8 carry ONLY what a grid output block is routed to, so silence here
+            # usually means no lane targets them — not a permission problem. Say the
+            # likely cause first; chasing the wrong one costs an afternoon.
+            out["error"] = (
+                "digital silence on USB %s. These channels carry only what a Grid USB "
+                "output block feeds them, so the usual cause is that no lane is routed "
+                "there — set the measured lane's out_portid to 14 (USB 5/6), which "
+                "measure_preset and the leveling tools do for you. If a lane IS routed "
+                "and it is still silent, then suspect microphone permission: on macOS a "
+                "denied grant returns silence rather than failing."
+                % "/".join(str(c) for c in chans))
+        return out
+    except Exception as e:
+        return _audio_err(e)
+
+
+@mcp.tool()
+def measure_preset(perceived: bool = False, di_path: str = "",
+                   in_channels: list = None, out_channels: list = None) -> dict:
+    """PLAY the reference riff into the current preset and measure what comes back.
+
+    Sends the sample to host USB outputs 5/6, which land on The Grid's USB Input 5/6 —
+    so the lane you want to measure must take USB 5/6 as its input (in_portid=12) and
+    send its output to USB 5/6 (out_portid=14). Use with_reamp_routing to arrange that
+    and put the routing back afterwards.
+
+    Host outputs 1-4 are REFUSED: they bypass The Grid and go straight to the analog
+    jacks, i.e. full-level audio into whatever the player is monitoring on."""
+    try:
+        from . import audio_io, loudness
+        path = di_path or audio_io.DEFAULT_SAMPLE_PATH
+        import os as _os
+        if not _os.path.exists(path):
+            return {"error": "no reference sample at %s" % path,
+                    "hint": "record one first: sample_arm(), play a riff, sample_stop()"}
+        stim, rate = audio_io.load_wav(path)
+        rec, rate = audio_io.play_and_record(
+            stim, rate=rate,
+            out_channels=tuple(out_channels) if out_channels
+            else audio_io.DEFAULT_REAMP_CHANNELS,
+            in_channels=tuple(in_channels) if in_channels
+            else audio_io.DEFAULT_MEASURE_CHANNELS)
+        out = loudness.analyze(rec, rate, perceived=perceived)
+        out["stimulus"] = path
+        out["stimulus_s"] = round(stim.shape[0] / float(rate), 2)
+        return out
+    except Exception as e:
+        return _audio_err(e)
+
+
+@mcp.tool()
+def compare_presets(reference_position: int = -1, positions: list = None,
+                    setlist_key: str = "", di_path: str = "", row: int = 0,
+                    perceived: bool = False) -> dict:
+    """COMPARE presets against a reference — is the difference LEVEL or TONE?
+
+    Plays the same riff through each preset and reports, per preset: the loudness gap in
+    dB, a 9-band spectral balance difference, crest factor, and a verdict saying whether
+    trimming would fix it. A tone difference is not fixable by leveling, and trying is
+    how a preset ends up both wrong and quiet.
+
+    `reference_position=-1` uses the current preset as the reference. Writes nothing."""
+    try:
+        from . import autolevel as leveling, loudness as L, audio_io  # noqa: F401
+    except Exception as e:
+        return _audio_err(e)
+    qc = _conn()
+
+    def _measure_here():
+        with leveling.reamp_routing(qc, row=row):
+            from . import audio_io as A
+            import os as _os
+            path = di_path or A.DEFAULT_SAMPLE_PATH
+            if not _os.path.exists(path):
+                raise RuntimeError("no reference sample at %s — record one with "
+                                   "sample_arm()" % path)
+            stim, rate = A.load_wav(path)
+            rec, rate = A.play_and_record(stim, rate=rate)
+            return L.analyze(rec, rate, perceived=perceived, spectrum=True)
+
+    try:
+        if reference_position >= 0:
+            qc.recall(folder_key=setlist_key, position=int(reference_position))
+        ref = _measure_here()
+        if ref.get("error"):
+            return {"error": ref["error"]}
+        rows = []
+        for pos in (positions or []):
+            qc.recall(folder_key=setlist_key, position=int(pos))
+            got = _measure_here()
+            if got.get("error"):
+                rows.append({"position": int(pos), "error": got["error"]})
+                continue
+            delta = None
+            if ref.get("lufs_integrated") is not None and got.get("lufs_integrated") is not None:
+                delta = round(got["lufs_integrated"] - ref["lufs_integrated"], 2)
+            spec = L.compare_spectra(ref.get("spectral_balance") or {},
+                                     got.get("spectral_balance") or {})
+            rows.append({
+                "position": int(pos),
+                "lufs": got.get("lufs_integrated"),
+                "level_delta_db": delta,
+                "crest_db": got.get("crest_db"),
+                "spectral_diff": spec["bands"],
+                "verdict": L.verdict(delta, spec),
+            })
+    except Exception as e:
+        return {"error": str(e)}
+    return {"reference": {"position": (reference_position if reference_position >= 0
+                                       else "current"),
+                          "lufs": ref.get("lufs_integrated"),
+                          "crest_db": ref.get("crest_db"),
+                          "spectral_balance": ref.get("spectral_balance")},
+            "presets": rows,
+            "note": "report only — nothing was written to the device"}
+
+
+@mcp.tool()
+def suggest_levels(positions: list = None, target_lufs: float = -18.0,
+                   metric: str = "lufs", setlist_key: str = "",
+                   di_path: str = "", row: int = 0) -> dict:
+    """REPORT-ONLY: measure presets and report the correction each needs, in dB.
+
+    Writes NOTHING to the device — it recalls each preset, plays the reference riff
+    through it, measures, and puts the routing back. Use level_preset / level_setlist to
+    apply. `metric="perceived"` levels by Zwicker loudness instead of LUFS, which suits
+    a setlist mixing dense high-gain presets with cleans (slower: ~0.9x realtime).
+
+    `positions` defaults to the current preset only. Record a reference riff first."""
+    try:
+        from . import autolevel as leveling
+    except Exception as e:
+        return _audio_err(e)
+    qc = _conn()
+    rows = []
+    try:
+        if not positions:
+            res = leveling.level_current(qc, target=target_lufs, metric=metric,
+                                         row=row, di_path=di_path or None,
+                                         dry_run=True)
+            rows.append({"position": "current", **_level_row(res)})
+        else:
+            for pos in positions:
+                qc.recall(folder_key=setlist_key, position=int(pos))
+                res = leveling.level_current(qc, target=target_lufs, metric=metric,
+                                             row=row, di_path=di_path or None,
+                                             dry_run=True)
+                rows.append({"position": int(pos), **_level_row(res)})
+    except Exception as e:
+        return {"error": str(e), "measured": rows}
+    vals = [r["measured"] for r in rows if r.get("measured") is not None]
+    return {"target": target_lufs, "metric": metric, "presets": rows,
+            "spread": (round(max(vals) - min(vals), 2) if len(vals) > 1 else None),
+            "note": "report only — nothing was written to the device"}
+
+
+def _level_row(res):
+    return {"measured": (res.get("iterations") or [{}])[0].get("measured"),
+            "correction_db": res.get("suggested_db"),
+            "true_peak_dbtp": (res.get("iterations") or [{}])[0].get("true_peak_dbtp"),
+            "error": res.get("error")}
+
+
+@mcp.tool()
+def level_preset(target_lufs: float = -18.0, metric: str = "lufs",
+                 tolerance: float = 0.5, max_iterations: int = 4, row: int = 0,
+                 di_path: str = "", save: bool = False, apply: bool = False) -> dict:
+    """LEVEL the current preset: measure, trim, re-measure until it lands on target.
+
+    REPORTS ONLY unless apply=True. Moving somebody's faders is a separate decision
+    from telling them what a preset needs, so it has to be asked for. Even with
+    apply=True nothing reaches the preset FILE until save=True.
+
+    The correction goes to a Gain block at the end of the measured lane (added if
+    absent) — amp master, cab and drive are never touched. A true-peak guard backs the
+    trim off rather than pushing the preset into the output limiter.
+
+    Leaves the preset DIRTY unless save=True. Returns every iteration so you can see the
+    convergence. The reamp routing is restored even if the run fails."""
+    try:
+        from . import autolevel as leveling
+    except Exception as e:
+        return _audio_err(e)
+    qc = _conn()
+    try:
+        out = leveling.level_current(qc, target=target_lufs, metric=metric,
+                                     tolerance=tolerance, max_iterations=max_iterations,
+                                     row=row, di_path=di_path or None,
+                                     dry_run=not apply)
+    except Exception as e:
+        return {"error": str(e)}
+    if save and out.get("written") and not out.get("error"):
+        try:
+            out["saved"] = save_preset()
+        except Exception as e:
+            out["save_error"] = str(e)
+    return out
+
+
+@mcp.tool()
+def level_scenes(target_lufs: float = -18.0, scenes: list = None,
+                 metric: str = "lufs", tolerance: float = 0.5, row: int = 0,
+                 di_path: str = "", save: bool = False, dry_run: bool = False) -> dict:
+    """LEVEL each SCENE of the current preset independently.
+
+    Measures every requested scene (default: all 8), then writes the per-scene values of
+    the Gain block's LEVEL in one pass. Scenes whose switch the device does not confirm,
+    or that cannot be measured, are reported as skipped and left untouched.
+
+    Per-scene values require the parameter to be assigned to scenes first; that is done
+    for you. Returns to scene 0 when finished."""
+    try:
+        from . import autolevel as leveling
+    except Exception as e:
+        return _audio_err(e)
+    qc = _conn()
+    try:
+        out = leveling.level_scenes(qc, scenes=scenes, target=target_lufs,
+                                    metric=metric, tolerance=tolerance, row=row,
+                                    di_path=di_path or None, dry_run=dry_run)
+    except Exception as e:
+        return {"error": str(e)}
+    if save and out.get("written"):
+        try:
+            out["saved"] = save_preset()
+        except Exception as e:
+            out["save_error"] = str(e)
+    return out
+
+
+@mcp.tool()
+def level_setlist(positions: list, setlist_key: str = "", target_lufs: float = -18.0,
+                  metric: str = "lufs", tolerance: float = 0.5, row: int = 0,
+                  di_path: str = "", per_scene: bool = False,
+                  save: bool = False) -> dict:
+    """LEVEL several presets in sequence — the unattended pass over a setlist.
+
+    Recalls each position, levels it (per preset, or per scene when per_scene=True),
+    optionally saves, and moves on. Stops at the first device error and reports what was
+    done up to that point rather than carrying on blindly.
+
+    Measure first with suggest_levels to see the corrections before anything is written."""
+    try:
+        from . import autolevel as leveling
+    except Exception as e:
+        return _audio_err(e)
+    qc = _conn()
+    done, failed = [], None
+    for pos in positions:
+        try:
+            qc.recall(folder_key=setlist_key, position=int(pos))
+            if per_scene:
+                res = leveling.level_scenes(qc, target=target_lufs, metric=metric,
+                                            tolerance=tolerance, row=row,
+                                            di_path=di_path or None)
+            else:
+                res = leveling.level_current(qc, target=target_lufs, metric=metric,
+                                             tolerance=tolerance, row=row,
+                                             di_path=di_path or None)
+            entry = {"position": int(pos), "converged": res.get("converged"),
+                     "final_delta_db": res.get("final_delta_db"),
+                     "final_trim_db": res.get("final_trim_db"),
+                     "limited": res.get("limited", False), "error": res.get("error")}
+            if save and res.get("written") and not res.get("error"):
+                entry["saved"] = save_preset()
+            done.append(entry)
+            if res.get("error"):
+                failed = "preset %s: %s" % (pos, res["error"])
+                break
+        except Exception as e:
+            failed = "preset %s: %s" % (pos, e)
+            break
+    return {"target": target_lufs, "metric": metric, "per_scene": per_scene,
+            "presets": done, "aborted_at": failed,
+            "note": ("routing is restored after every preset; presets not listed were "
+                     "not touched")}
+
+
+@mcp.tool()
+def switch_scene(scene: int) -> str:
+    """WRITE: switch the active scene (0–7 = A–H) within the current preset.
+    Scenes store per-block parameter values and bypass states."""
+    _conn().set_scene(scene)
+    return f"Switched to scene {'ABCDEFGH'[scene] if 0 <= scene < 8 else scene}."
+
+
+@mcp.tool()
+def switch_preset(position: int = 0, setlist_key: str = "/media/p4/Presets/My Presets",
+                  is_factory: bool = False, downloads_cloud_id: str = "",
+                  plugin_key: str = "") -> dict:
+    """WRITE: switch the active preset. Addressing depends on the source:
+      * My Presets / Factory: setlist_key + position (0-based) [+ is_factory].
+      * Downloads (cloud):     downloads_cloud_id = the preset's cloud_id (from
+                               search_directory's 'key'/list). folder+position do NOT
+                               work for Downloads.
+      * Plugin banks:          plugin_key.
+    Returns the loaded preset's signal chain (captured from the push the device sends
+    on switch — works whether connected directly or bridged to Cortex Control)."""
+    import time
+    qc = _conn()
+    qc._pending.clear()
+    if downloads_cloud_id:
+        qc.recall(downloads_key=downloads_cloud_id)
+    elif plugin_key:
+        qc.recall(plugin_key=plugin_key)
+    else:
+        qc.recall(setlist_key, position, is_factory=is_factory)
+    want = P.NAME_TO_CMD["RecallPreset"]
+    bp = None
+    deadline = time.time() + 3.5
+    while time.time() < deadline and bp is None:
+        qc._collect(0.15)
+        for cmd, obj, raw, pb in list(qc._pending):
+            if cmd == want and obj is not None and obj.HasField("preset") \
+                    and sum(1 for ch in obj.preset.chains for m in ch.models if m.hash):
+                bp = obj.preset
+            qc._pending.remove((cmd, obj, raw, pb))
+    return {"loaded": bool(bp), "preset": _preset_summary(bp) if bp else None}
+
+
+# Performance-mode id map (Mode(14)) — FULLY captured live, ids 0-8.
+#   BASE:   0=Preset, 1=Scene, 2=Stomp.
+#   HYBRID: 3-8 = a "top row A-D / bottom row E-H" pairing of two base modes. The row
+#           order is part of the id, following id = 3 + 2*top + bottom_rank (bottom_rank
+#           = 0/1 = which of the two OTHER base modes sits on the bottom, lower id first):
+#             3=Preset/Scene 4=Preset/Stomp | 5=Scene/Preset 6=Scene/Stomp |
+#             7=Stomp/Preset 8=Stomp/Scene.  A hybrid always combines exactly 2 modes
+#           (one per footswitch row). All nine ids verified on-device.
+_BASE = {"preset": 0, "scene": 1, "stomp": 2}
+MODES = dict(_BASE, hybrid=6,
+             **{f"{a}+{b}": v for a, b, v in (
+                 ("preset", "scene", 3), ("preset", "stomp", 4),
+                 ("scene", "preset", 5), ("scene", "stomp", 6),
+                 ("stomp", "preset", 7), ("stomp", "scene", 8))},
+             **{f"{a}/{b}": v for a, b, v in (
+                 ("preset", "scene", 3), ("preset", "stomp", 4),
+                 ("scene", "preset", 5), ("scene", "stomp", 6),
+                 ("stomp", "preset", 7), ("stomp", "scene", 8))})
+MODE_NAMES = {0: "Preset", 1: "Scene", 2: "Stomp",
+              3: "Preset+Scene Hybrid (Preset top A-D / Scene bottom E-H)",
+              4: "Preset+Stomp Hybrid (Preset top A-D / Stomp bottom E-H)",
+              5: "Scene+Preset Hybrid (Scene top A-D / Preset bottom E-H)",
+              6: "Scene+Stomp Hybrid (Scene top A-D / Stomp bottom E-H)",
+              7: "Stomp+Preset Hybrid (Stomp top A-D / Preset bottom E-H)",
+              8: "Stomp+Scene Hybrid (Stomp top A-D / Scene bottom E-H)"}
+
+
+@mcp.tool()
+def get_mode() -> dict:
+    """Read the current performance mode (footswitch behavior) and the mode cycle.
+    Mode(14) READ. Returns {mode, mode_name, available_modes:[ids], cycle:[names]} —
+    `available_modes` is the Preset/Scene/Stomp/Hybrid cycle the device steps through
+    (BANK DOWN+TEMPO on the unit). Read-only. Ids: 0=Preset, 6=Scene+Stomp Hybrid."""
+    m = _conn().read_state("Mode", timeout_ms=3000)
+    if m is None:
+        return {"note": "no Mode reply"}
+    avail = [int(x) for x in m.available_modes.modes] if m.HasField("available_modes") else []
+    return {"mode": int(m.mode), "mode_name": MODE_NAMES.get(int(m.mode), f"#{m.mode}"),
+            "available_modes": avail,
+            "cycle": [MODE_NAMES.get(i, f"#{i}") for i in avail]}
+
+
+@mcp.tool()
+def switch_mode(mode) -> dict:
+    """WRITE: set the active performance mode (footswitch behavior). Accepts a name
+    ('preset', 'hybrid'/'scene+stomp') or a raw numeric id. Mode(14) UPDATE {mode};
+    the device echoes it. The target must be in the preset's available_modes cycle
+    (see get_mode) — switching to an unavailable mode is refused. Confirmed ids:
+    0=Preset, 6=Scene+Stomp Hybrid."""
+    mid = MODES.get(str(mode).lower()) if not isinstance(mode, int) else mode
+    if mid is None:
+        return {"error": f"unknown mode {mode!r}. Known: {sorted(set(MODES))} or an id."}
+    qc = _conn()
+    avail = []
+    cur = qc.read_state("Mode", timeout_ms=2000)
+    if cur is not None and cur.HasField("available_modes"):
+        avail = [int(x) for x in cur.available_modes.modes]
+    if avail and mid not in avail:
+        return {"error": f"mode {mid} not in this preset's cycle {avail} — set the "
+                         "cycle first with set_mode_cycle(...)."}
+    qc.set_mode(mid)
+    return {"mode": mid, "mode_name": MODE_NAMES.get(mid, f"#{mid}")}
+
+
+@mcp.tool()
+def set_mode_cycle(modes: list) -> dict:
+    """WRITE: set which performance modes the footswitch cycle steps through
+    (Modes Configuration). Mode(14) UPDATE {available_modes{modes:[...]}}; e.g.
+    [0, 6] = Preset <-> Scene+Stomp Hybrid. Accepts names or ids. NOTE: if the
+    currently-active mode is dropped from the cycle, the device falls back to Preset
+    (0) — confirmed live. Ids: 0=Preset, 6=Scene/Stomp hybrid, 8=Stomp/Scene (swapped
+    rows). Does not itself change the active mode (call switch_mode after)."""
+    ids = []
+    for x in modes:
+        v = MODES.get(str(x).lower()) if not isinstance(x, int) else x
+        if v is None:
+            return {"error": f"unknown mode {x!r} in {modes}."}
+        ids.append(v)
+    _conn().set_mode_cycle(ids)
+    return {"available_modes": ids,
+            "cycle": [MODE_NAMES.get(i, f"#{i}") for i in ids]}
+
+
+# Measured 2026-09-09 on a QC (CorOS 4.1.0), reading the device against Cortex
+# Control's own I/O panel: input 1 stored 0.0 with the app showing Instrument,
+# input 2 stored 1.0 with the app showing Mic (a condenser, 48V on, +25 dB trim).
+# This was a 3-position guess before — {0: instrument, 0.5: mic, 1.0: line} —
+# which reported that mic input as a LINE input. 0.5 has never been observed;
+# anything that is not one of the two measured values says so rather than being
+# rounded into a name.
+#
+# Measured on a FULL Quad Cortex. The Quad Cortex Mini has no input-type switch
+# at all, so on an ATMA the field is not a user-facing control and these names
+# should not be trusted — report what is stored, do not act on it.
+INPUT_TYPES = {0.0: "instrument", 1.0: "mic"}
+
+
+def _input_type_name(value):
+    """The port's input type, or `unknown(v)` for a value nobody has measured."""
+    v = float(value)
+    for known, name in INPUT_TYPES.items():
+        if abs(v - known) < 0.01:
+            return name
+    return f"unknown({v:.3f})"
+
+
+@mcp.tool()
+def get_io_settings() -> dict:
+    """Read the hardware I/O port settings: inputs (level, type, impedance/Z-mode,
+    ground lift, plugged), outputs (level, mute, ground lift), headphones, USB,
+    and input/output pairing.
+
+    Input `type` is one of instrument / mic / line — a 3-position control
+    (0.0 / 0.5 / 1.0). Cortex Control's own panel only offers instrument and mic,
+    so a port set to line on the unit itself can be read and restored here but
+    not through the app. Read-only; write with set_io_port."""
+    io = _conn().read_message("IOSettings")
+    if io is None or not io.HasField("settings"):
+        return {"note": "no IO settings returned"}
+    s = io.settings
+    def ins(p):
+        return {"port": p.input_port_id, "plugged": p.plugged,
+                "level": round(p.level, 3),
+                "type": _input_type_name(p.input_type),
+                "impedance": round(p.input_zmode, 3),
+                "ground_lift": bool(p.ground_lift)}
+    def outs(p):
+        return {"port": p.output_port_id, "plugged": p.plugged,
+                "level": round(p.level, 3), "mute": p.mute,
+                "ground_lift": bool(p.ground_lift)}
+    return {
+        "input_pairing_xlr1_2": io.xlr1_2_linked,
+        "output_pairing_3_4": io.out3_4_linked,
+        "inputs": [ins(p) for p in s.in_port],
+        "outputs": [outs(p) for p in s.out_port],
+        "headphones": ({"level": round(s.hp_port.level, 3),
+                        "plugged": s.hp_port.plugged} if s.HasField("hp_port") else None),
+        "usb": ({"level": round(s.usb_port.level, 3),
+                 "dry_wet": round(s.usb_port.dry_wet, 3)} if s.HasField("usb_port") else None),
+    }
+
+
+def _norm(model_hash, param_index, display_value):
+    """Convert a display value to the normalized 0-1 the device stores (taper-aware)."""
+    return catalog.to_norm(model_hash, param_index, display_value)
+
+
+@mcp.tool()
+def build_preset(spec: dict, clear: bool = True) -> dict:
+    """Build a whole preset from a spec (the way to create multiamp-class presets
+    from a prompt). Clears the grid then lays out chains/blocks/routing/splitters
+    and sets params. Grid is 4 rows x 8 columns; rows 1&3 = Path A, 2&4 = Path B.
+
+    spec = {
+      "name": "My Rig",
+      "chains": [
+        { "row": 0, "in_port": 1, "out_port": 16,
+          "splitter": {"split_col": -1, "mix_col": 6},   # optional (parallel)
+          "mixer": true,                                  # optional
+          "blocks": [
+            {"col": 1, "hash": 27, "params": {"0": 5.0}}, # params are DISPLAY values,
+            {"col": 3, "hash": 1166}                       #   keyed by param index
+          ] } ] }
+
+    Find device hashes with find_devices. Returns the resulting topology.
+    WRITE. Does not persist until you save; spec `name` is NOT applied to the live
+    grid (preset names live on the preset FILE) — pass it to save_preset /
+    save_preset_as, which is what actually names the preset."""
+    qc = _conn()
+    if clear:
+        qc.clear_grid()
+        import time
+        time.sleep(0.3)
+    import time
+    for ch in spec.get("chains", []):
+        row = ch.get("row", 0)
+        if ch.get("in_port") is not None or ch.get("out_port") is not None:
+            qc.set_routing(row, ch.get("in_port"), ch.get("out_port")); time.sleep(0.06)
+        sp = ch.get("splitter")
+        if sp:
+            qc.set_split_points(row, sp.get("split_col", -1),
+                                sp.get("mix_col", -1)); time.sleep(0.06)
+        for blk in ch.get("blocks", []):
+            qc.add_block(blk["hash"], row=row, column=blk["col"]); time.sleep(0.06)
+            for pidx, disp in (blk.get("params") or {}).items():
+                qc.set_param(row, blk["col"], int(pidx),
+                             _norm(blk["hash"], int(pidx), disp)); time.sleep(0.03)
+    time.sleep(0.5)
+    bp = qc.get_current_preset()
+    return _preset_summary(bp) if bp else {"note": "built; read-back pending"}
+
+
+@mcp.tool()
+def add_block(row: int, column: int, device_hash: int, params: dict = None) -> str:
+    """WRITE: place a device block at grid (row 0-3, column 0-7). params = {param
+    index: DISPLAY value}. Use find_devices for hashes."""
+    qc = _conn()
+    qc.add_block(device_hash, row=row, column=column)
+    import time
+    for pidx, disp in (params or {}).items():
+        time.sleep(0.05)
+        qc.set_param(row, column, int(pidx), _norm(device_hash, int(pidx), disp))
+    return f"Added {catalog.name_of(device_hash)} at row{row} col{column}."
+
+
+@mcp.tool()
+def add_capture(row: int, column: int, capture_key: str = "", capture_name: str = "",
+                version: str = "v1", query: str = "") -> dict:
+    """WRITE: place a Neural Capture block at grid (row, column) and load a capture
+    into it. Provide either capture_key (+capture_name) from search_directory, OR a
+    `query` to look one up by name in the on-device captures. version 'v1'|'v2' picks
+    the V1/V2 capture block. The capture must already be on the device (factory, or
+    downloaded via Cortex Cloud)."""
+    from . import directory
+    if query and not capture_key:
+        hits = directory.search(_catalog(), query, category="captures", limit=1)
+        if not hits:
+            return {"error": f"no on-device capture matches {query!r}"}
+        capture_key = hits[0]["key"]; capture_name = hits[0]["name"]
+    if not capture_key:
+        return {"error": "provide capture_key (from search_directory) or query"}
+    _conn().set_capture(row, column, capture_key, capture_name, version=version)
+    return {"placed": "Neural Capture", "version": version, "row": row, "column": column,
+            "capture": capture_name or capture_key[:12]}
+
+
+@mcp.tool()
+def add_ir(row: int, column: int, ir_key: str = "", ir_name: str = "",
+           stereo: bool = False, query: str = "") -> dict:
+    """WRITE: place an IR-loader block at grid (row, column) and load an impulse
+    response. Provide ir_key (a `CIR_…` key from search_directory category='irs')
+    +ir_name, OR a `query` to look one up by name. stereo picks the mono/stereo loader.
+    The IR must already be on the device."""
+    from . import directory
+    if query and not ir_key:
+        hits = directory.search(_catalog(), query, category="irs", limit=1)
+        if not hits:
+            return {"error": f"no on-device IR matches {query!r}"}
+        ir_key = hits[0]["key"]; ir_name = hits[0]["name"]
+    if not ir_key:
+        return {"error": "provide ir_key (from search_directory category='irs') or query"}
+    _conn().set_ir(row, column, ir_key, ir_name, stereo=stereo)
+    return {"placed": "IR loader", "stereo": stereo, "row": row, "column": column,
+            "ir": ir_name or ir_key}
+
+
+@mcp.tool()
+def add_split(row: int, split_col: int = 0, mix_col: int = -1) -> str:
+    """WRITE: set a lane's split/mix points — COLUMN indices, not percentages.
+    split_col = the column the signal branches BEFORE (put it after the shared blocks);
+    mix_col = the column the branch merges back at, or -1 for a no-merge tap (feeds the
+    row below without polluting this lane — the shared-front trick). (-1, -1) removes
+    the split. See build_preset's `splitter` and the build-preset-routing skill."""
+    qc = _conn()
+    qc.set_split_points(row, int(split_col), int(mix_col))
+    return f"Lane {row} split at col {split_col}, mix at col {mix_col}."
+
+
+@mcp.tool()
+def set_lane_routing(row: int, in_portid: int = None, out_portid: int = None) -> str:
+    """WRITE: set a grid lane's input/output routing (portids). in=1 main input, out=19
+    main output; 0 = idle. Mirrors clear_grid's clean routing."""
+    _conn().set_routing(row, in_portid=in_portid, out_portid=out_portid)
+    return f"Routed lane {row}: in={in_portid} out={out_portid}."
+
+
+@mcp.tool()
+def set_lane_output(row: int, pan: float = None, volume: float = None,
+                    mute: bool = None, solo: bool = None) -> str:
+    """WRITE: set a grid lane's output (Lane Output Control): pan (0.0=hard L, 0.5=
+    center, 1.0=hard R), volume (0.0-1.0), mute, solo. For a STEREO multi-amp blend,
+    pan the parallel BRANCH amp lanes (e.g. one ~0.3 left, one ~0.7 right) and leave
+    the main/output row centered — panning the output row pans the whole mix."""
+    qc = _conn()
+    import time
+    # LaneOutputControl param order: VOLUME=0, PAN=1, MUTE=2, SOLO=3
+    updates = [(0, volume), (1, pan)]
+    if mute is not None:
+        updates.append((2, 1.0 if mute else 0.0))
+    if solo is not None:
+        updates.append((3, 1.0 if solo else 0.0))
+    done = {}
+    for idx, val in updates:
+        if val is not None:
+            qc.set_lane_param(row, "output_control", idx, float(val))
+            done[{0: "volume", 1: "pan", 2: "mute", 3: "solo"}[idx]] = float(val)
+            time.sleep(0.05)
+    return f"Set lane {row} output {done}."
+
+
+@mcp.tool()
+def set_mixer(row: int, level_a: float = None, pan_a: float = None,
+              level_b: float = None, pan_b: float = None, phase: bool = None,
+              mixer_level: float = None, column: int = 0) -> str:
+    """WRITE: set the MIXER at a lane's merge point (the magenta 'M' node created by
+    a split whose mix_col >= 0). pan_a/pan_b: 0.0=hard L, 0.5=center, 1.0=hard R —
+    this is how you get STEREO WIDTH from a merged multi-amp rig (pan A left, B right).
+    A = the main lane, B = the branch that merges in. Levels are 0.0-1.0.
+    PAN SCALE (verified on-device): the QC displays pan as 0-50 per side, so the
+    reading is (0.5 - value) * 100 — pan_a=0.25 shows "25 L", 0.375 shows "13 L",
+    and 0.0/1.0 are hard L/R shown as "50". Halve the number you want, then offset
+    from 0.5.
+    NOTE the mixer is a lane SUB-BLOCK, not a grid block: it has no row/column cell and
+    does NOT appear in get_current_preset's `blocks`, so set_parameter(row, col, ...)
+    silently does nothing to it — use this tool."""
+    qc = _conn()
+    import time
+    # Mixer param order: LEVEL A=0, PAN A=1, LEVEL B=2, PAN B=3, PHASE=4, MIXER LEVEL=5
+    names = {0: "level_a", 1: "pan_a", 2: "level_b", 3: "pan_b",
+             4: "phase", 5: "mixer_level"}
+    updates = [(0, level_a), (1, pan_a), (2, level_b), (3, pan_b),
+               (4, None if phase is None else (1.0 if phase else 0.0)),
+               (5, mixer_level)]
+    done = {}
+    for idx, val in updates:
+        if val is not None:
+            qc.set_lane_param(row, "mixer", idx, float(val), column=column)
+            done[names[idx]] = float(val)
+            time.sleep(0.05)
+    if not done:
+        return "No mixer values given (nothing sent)."
+    return f"Set lane {row} mixer {done}."
+
+
+@mcp.tool()
+def set_preset_meta(name: str = None, tempo: int = None, default_scene: int = None,
+                    scene_labels: list = None, scene_colors: list = None) -> str:
+    """WRITE: set preset metadata on the LIVE preset. scene_labels / scene_colors (up
+    to 8 entries for scenes A-H; None entries skipped, "" clears) use the VERIFIED
+    SceneLabel/SceneColor ops. `name` cannot be set live — preset names live on the
+    preset file; pass it to save_preset / save_preset_as instead (ignored here with a
+    warning). tempo/default_scene are best-effort (unverified op). Unlabeled scenes
+    that hold scene data show as "Undefined" on the device — label the ones you use."""
+    _conn().set_preset_meta(tempo=tempo, default_scene=default_scene,
+                            scene_labels=scene_labels, scene_colors=scene_colors)
+    out = f"Set preset meta: scene_labels={scene_labels} scene_colors={scene_colors}"
+    if tempo is not None or default_scene is not None:
+        out += f" tempo={tempo} default_scene={default_scene} (best-effort/unverified)"
+    if name is not None:
+        out += (f". NOTE: name={name!r} NOT applied — names are set by the save op; "
+                "pass it to save_preset/save_preset_as.")
+    return out + "."
+
+
+def _slot_occupant(folder_key, index):
+    """Best-effort: the preset file already at (folder_key, index) per the DIRECTORY
+    catalog, or None if the slot looks empty / the catalog can't tell."""
+    cat = _catalog()
+    for fo in (cat or {}).get("presets", []):
+        if fo.get("key") == folder_key:
+            for f in fo.get("files", []):
+                if f.get("index") == index:
+                    return f
+    return None
+
+
+def _bank_label(position: int, device_type: str | None = None) -> str:
+    """Human bank/slot label for a 0-based setlist position. The Quad Cortex Mini
+    (device_type 'ATMA') banks presets in 4s (slots A-D) to match its 4 footswitches,
+    so position 9 is 3B; the full Quad Cortex banks in 8s (A-H), making 9 = 2B. Recall
+    positions are the same 0-based index either way — only the displayed label differs."""
+    per_bank = 4 if (device_type or "").upper() == "ATMA" else 8
+    return f"{position // per_bank + 1}{'ABCDEFGH'[position % per_bank]}"
+
+
+@mcp.tool()
+def list_empty_slots(setlist_key: str = "/media/p4/Presets/My Presets",
+                     limit: int = 8) -> dict:
+    """Free ("Unsaved") preset positions in a setlist folder — the SAFE build targets
+    (never build over a named preset). A setlist is a fixed 256-slot table; free slots
+    are listed with an EMPTY name. Positions map to banks per device: the full QC banks
+    in 8s (0-7 = 1A-1H, 8-15 = 2A-2H, …); the Quad Cortex Mini banks in 4s (0-3 = 1A-1D,
+    8-11 = 3A-3D, so position 9 = 3B). Recall positions are identical — only labels differ.
+    Read-only. NOTE `source`: 'snapshot' can be stale — a slot saved since the snapshot
+    may still show empty; verify the target with current_preset_position/read if unsure."""
+    cur = None    # the slot the user has OPEN — if it's empty, it's the intended target
+    dev_type = None
+    try:
+        conn = _conn()
+        dev_type = conn.device_type
+        p = conn.get_setlist_position() or {}
+        if p.get("folder_key") == setlist_key and not p.get("is_factory"):
+            cur = int(p.get("position"))
+    except Exception:
+        pass
+    cat = _catalog()
+    for fo in (cat or {}).get("presets", []):
+        if fo.get("key") == setlist_key:
+            files = fo.get("files", [])
+            present = {f.get("index") for f in files}
+            free = sorted({f["index"] for f in files if not f.get("name")} |
+                          {i for i in range(256) if i not in present})
+            def label(i):
+                return _bank_label(i, dev_type)
+            out = {"setlist": setlist_key, "source": _catalog_source}
+            if cur is not None and cur in free:
+                free.remove(cur)
+                free.insert(0, cur)
+                out["recommended"] = {"position": cur, "slot": label(cur),
+                                      "why": "currently OPEN on the device and empty — "
+                                             "the user likely selected it on purpose; "
+                                             "build here (no recall needed)."}
+            out["empty_positions"] = [{"position": i, "slot": label(i)}
+                                      for i in free[:limit]]
+            return out
+    out = {"error": f"folder {setlist_key!r} not in the directory catalog",
+           "source": _catalog_source}
+    if _catalog_source == "empty":
+        out["bootstrap"] = _BOOTSTRAP_HINT
+    return out
+
+
+@mcp.tool()
+def save_preset_as(name: str, setlist_key: str = "", position: int = -1,
+                   overwrite: bool = False) -> dict:
+    """WRITE: save the CURRENT working grid as preset `name` via File CREATE — the same
+    op Cortex Control's Save uses (File{action=CREATE, folder{key, files{index, name}}},
+    no payload; the device commits its live grid). Defaults target the currently loaded
+    slot. SAFETY: refuses to write into a slot that already holds a preset with a
+    different name unless overwrite=True — use list_empty_slots to pick a free target.
+    Never uses RecallPreset SAVE (which hangs on an Unsaved slot)."""
+    qc = _conn()
+    pos = qc.get_setlist_position() or {}
+    folder = setlist_key or pos.get("folder_key") or "/media/p4/Presets/My Presets"
+    idx = position if position >= 0 else int(pos.get("position", 0))
+    occ = _slot_occupant(folder, idx)
+    if occ and occ.get("name") and occ["name"] != name and not overwrite:
+        return {"error": f"slot {idx} in {folder!r} already holds {occ['name']!r} — "
+                         "pass an empty position (see list_empty_slots) or overwrite=True."}
+    qc.write_preset_file(folder, idx, name)
+    return {"saved_as": name, "setlist": folder, "position": idx,
+            "replaced": (occ or {}).get("name") or None}
+
+
+@mcp.tool()
+def remove_block(row: int, column: int) -> str:
+    """WRITE: remove the block at grid (row, column)."""
+    _conn().delete_block(row, column)
+    return f"Removed block at row{row} col{column}."
+
+
+@mcp.tool()
+def set_parameter(row: int, column: int, param_index: int, display_value: float,
+                  device_hash: int = 0) -> str:
+    """WRITE: set a block parameter to a DISPLAY value (converted using the device's
+    range if device_hash is given, else sent as-is 0-1)."""
+    val = _norm(device_hash, param_index, display_value) if device_hash else display_value
+    _conn().set_param(row, column, param_index, val)
+    return f"Set param {param_index} = {display_value} at row{row} col{column}."
+
+
+@mcp.tool()
+def set_parameter_scenes(row: int, column: int, param_index: int, values: list,
+                         device_hash: int = 0) -> str:
+    """WRITE: set a parameter's per-scene values at once (values = up to 8 DISPLAY
+    values, one per scene A-H). Marks the param scene-varying. If device_hash is given,
+    values are converted from display units; else sent as-is (0-1)."""
+    vals = [_norm(device_hash, param_index, v) if device_hash else v for v in values]
+    _conn().set_param_scenes(row, column, param_index, vals)
+    return f"Set param {param_index} across {len(vals)} scenes at row{row} col{column}."
+
+
+@mcp.tool()
+def assign_expression(row: int, column: int, param_index: int, expression: int,
+                      expr_min: float = 0.0, expr_max: float = 1.0) -> str:
+    """WRITE: assign a block parameter to an expression pedal — the Quad Cortex's
+    per-parameter MIDI handle (the QC has no direct per-parameter MIDI CC mapping;
+    expression pedals are the equivalent, driven over MIDI). `expression`: 0 = none
+    (clears the assignment), 1 = Expression Pedal 1 (driven by MIDI CC#1), 2 =
+    Expression Pedal 2 (MIDI CC#2 — no physical jack, MIDI-only). `expr_min`/`expr_max`
+    bound the swept range in NORMALIZED units (0.0-1.0 = full range); the param's value
+    then tracks the pedal/CC, so an unfed pedal rests it within that range. Discrete
+    dropdown params (e.g. Pitch Correction ROOT/MODE) can be assigned too, not just
+    knobs. Verify with get_current_preset — each block reports an `expression` map."""
+    if expression not in (0, 1, 2):
+        return "expression must be 0 (none), 1 (Exp 1 / CC#1), or 2 (Exp 2 / CC#2)."
+    _conn().assign_expression(row, column, param_index, expression, expr_min, expr_max)
+    pedal = {0: "cleared", 1: "Exp 1 (CC#1)", 2: "Exp 2 (CC#2)"}[expression]
+    return f"Assigned param {param_index} at row{row} col{column} -> {pedal}."
+
+
+@mcp.tool()
+def set_block_bypass(row: int, column: int, bypassed: bool = True,
+                     scenes: list = None) -> str:
+    """WRITE: bypass (bypassed=True) or re-enable a block at grid (row, column).
+    scenes: omit to apply to the current scene, or pass up to 8 booleans for explicit
+    per-scene (A-H) bypass states. Per-scene bypass reads the block's bypass param
+    index off the device (it is one past the block's last readable param), assigns it
+    to scenes, then writes each scene — verified on amps, captures, reverbs AND delays.
+    It walks all 8 scenes, so it takes a few seconds."""
+    _conn().set_block_bypass(row, column, bypassed=bypassed, scenes=scenes)
+    state = "bypassed" if (bypassed and scenes is None) else ("per-scene" if scenes else "enabled")
+    return f"Block at row{row} col{column} -> {state}."
+
+
+@mcp.tool()
+def clear_grid() -> str:
+    """WRITE: delete all blocks in the current preset (start from empty)."""
+    n = _conn().clear_grid()
+    return f"Cleared {n} blocks."
+
+
+@mcp.tool()
+def save_preset(name: str = "") -> str:
+    """WRITE: persist the current working grid to the loaded slot via File CREATE (the
+    app's real Save op). Pass `name` for a new/Unsaved slot; if omitted, reuses the
+    slot's existing preset name. Does NOT use RecallPreset SAVE (that hangs an Unsaved
+    slot). To save into a DIFFERENT slot use save_preset_as."""
+    qc = _conn()
+    pos = qc.get_setlist_position() or {}
+    folder = pos.get("folder_key") or "/media/p4/Presets/My Presets"
+    idx = int(pos.get("position", 0))
+    if not name:
+        # reuse the slot's existing name: directory occupant first (authoritative),
+        # then the working preset's own name field
+        occ = _slot_occupant(folder, idx)
+        name = (occ or {}).get("name") or ""
+        if not name:
+            bp = qc.get_current_preset()
+            name = getattr(bp, "name", "") or ""
+        if not name:
+            return ("This slot is Unsaved and the working preset has no name — "
+                    "pass name= explicitly (a nameless save would create 'Untitled').")
+    qc.write_preset_file(folder, idx, name)
+    return f"Saved preset as '{name}' (pos {idx})."
+
+
+@mcp.tool()
+def find_devices(query: str = "", category: str = "", limit: int = 25) -> list:
+    """Search the device catalog (amps, cabs, pedals, …) by name, emulated gear,
+    or category. Returns hash/id, name, category, and the real gear it's based on.
+    Read-only. Examples: find_devices(category='Guitar Amplifier'),
+    find_devices(query='Marshall'), find_devices(query='DLX', category='Amp')."""
+    res = catalog.find(query or None, category or None)[:limit]
+    return [{"hash": m["id"], "name": m["name"], "category": m["category"],
+             "based_on": m["tm"]} for m in res]
+
+
+_catalog_cache = None
+_catalog_source = None       # 'device' | 'snapshot' | 'empty' — where the cache came from
+
+
+def _snapshot_path():
+    """On-disk DIRECTORY snapshot (structure_directory output + _favorites/_counts),
+    refreshed automatically after a good live read."""
+    return os.environ.get("QC_CATALOG_JSON") or os.path.join(
+        os.path.dirname(__file__), "..", "..", "interceptor", "catalog.json")
+
+
+def _catalog_file_count(cat):
+    from . import directory
+    return sum(v["files"] for v in directory.counts(cat).values())
+
+
+def _load_snapshot():
+    import json
+    try:
+        with open(_snapshot_path()) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def _save_snapshot(cat):
+    import json
+    from . import directory
+    try:
+        out = dict(cat)
+        out.setdefault("_counts", directory.counts(cat))
+        with open(_snapshot_path(), "w") as fh:
+            json.dump(out, fh, indent=1)
+    except (OSError, TypeError):
+        pass
+
+
+def _catalog(refresh=False):
+    """Cached device DIRECTORY (presets / IRs / captures). Prefers a live read — which
+    works in BOTH bridge and direct mode (one File READ; the device streams the whole
+    catalog in ~12s). Falls back to the on-disk snapshot if the live read is worse than
+    the snapshot (e.g. interrupted stream). A good live read refreshes the snapshot,
+    keeping it warm. Cached per session; refresh=True re-pulls."""
+    global _catalog_cache, _catalog_source
+    if _catalog_cache is not None and not refresh:
+        return _catalog_cache
+    try:
+        live = _conn().list_directory()
+    except Exception:
+        live = None
+    live_n = _catalog_file_count(live) if live else 0
+    snap = _load_snapshot()
+    snap_n = _catalog_file_count(snap) if snap else 0
+    # Bridge reads often return only a partial trickle (e.g. 0 presets, a few
+    # captures), so a nonzero count isn't enough — trust the live read only when it's
+    # at least as complete as the snapshot; otherwise use the snapshot. A good live
+    # read refreshes the snapshot, keeping it warm for later bridge sessions.
+    if live and live_n >= snap_n and live_n > 0:
+        _catalog_cache, _catalog_source = live, "device"
+        _save_snapshot(live)
+    elif snap and snap_n > 0:
+        _catalog_cache, _catalog_source = snap, "snapshot"
+    else:
+        _catalog_cache = live or {"presets": [], "irs": [], "captures": []}
+        _catalog_source = "empty"
+    return _catalog_cache
+
+
+_BOOTSTRAP_HINT = (
+    "No directory snapshot yet (interceptor/catalog.json is gitignored — it holds "
+    "personal library names). Call directory_summary(refresh=True): the live listing "
+    "works in BOTH bridge and direct mode (takes ~15s — the device streams the whole "
+    "catalog) and auto-saves the snapshot.")
+
+
+@mcp.tool()
+def directory_summary(refresh: bool = False) -> dict:
+    """Counts of the on-device DIRECTORY: presets, IRs (impulse responses), and neural
+    captures, each as {folders, files}. Read-only. Cached per session. If source is
+    'empty', the returned bootstrap hint explains how to (re)generate the snapshot."""
+    from . import directory
+    out = directory.counts(_catalog(refresh))
+    out["source"] = _catalog_source   # 'device' | 'snapshot' | 'empty'
+    if _catalog_source == "empty":
+        out["bootstrap"] = _BOOTSTRAP_HINT
+    return out
+
+
+@mcp.tool()
+def search_directory(query: str = "", category: str = "", limit: int = 30,
+                     refresh: bool = False) -> list:
+    """Search the on-device DIRECTORY by name. category = 'presets' | 'captures' |
+    'irs' (blank = all). Returns items with folder_key + position so a preset hit can
+    be loaded via switch_preset(position, setlist_key=folder_key, is_factory=...).
+    Capture/IR hits include their content 'key' (hash) used to reference them in a
+    block. Read-only. Examples: search_directory('SRV','presets'),
+    search_directory('Laney','captures')."""
+    from . import directory
+    cat = category or None
+    hits = directory.search(_catalog(refresh), query, category=cat, limit=limit)
+    return [{"name": h["name"], "category": h["category"],
+             "folder_name": h["folder_name"], "setlist_key": h["folder_key"],
+             "position": h["index"], "is_factory": h["is_factory"],
+             "is_downloads": h["folder_key"].startswith("cloud-0"),
+             "downloads_cloud_id": h.get("cloud_id", ""),
+             "author": h["author"], "key": h["key"]} for h in hits]
+
+
+@mcp.tool()
+def list_favorites(favorites: bool = True, kind: str = "preset") -> list:
+    """The device's Favorites (favorites=True) or Recents (favorites=False):
+    [{name, folder_name, setlist_key, is_factory, is_plugin}]. Load a preset one
+    via switch_preset. CorOS 4.1 keeps three separate lists — `kind` is
+    'preset', 'ir' or 'capture' (64 entries each); on 4.0 the device ignores it
+    and answers with its single combined list. Read-only."""
+    items = _conn().list_recents_favorites(favorites=favorites, kind=kind)
+    if not items and kind == "preset":
+        # bridge read empty -> fall back to the snapshot's captured favorites/recents
+        snap = _load_snapshot() or {}
+        items = (snap.get("_favorites") or {}).get(
+            "favorites" if favorites else "recents", [])
+    return [{"name": it["name"], "folder_name": it["folder_name"],
+             "setlist_key": it["folder_key"], "is_factory": it["is_factory"],
+             "is_plugin": it["is_plugin"],
+             "product_key": it.get("product_key", "")} for it in items]
+
+
+@mcp.tool()
+def list_device_presets(model: str = "", limit: int = 40) -> dict:
+    """Device presets (CorOS 4.1+): saved settings for a single device — amp,
+    drive, reverb, utility — that can be recalled into any rig. `model` is a
+    block name or numeric hash (empty = summarise every model that has presets).
+    Read-only; load one with load_device_preset."""
+    gate = P.require("model_presets", "Device presets")
+    if gate:
+        return {"error": gate}
+    model_hash = _resolve_model(model) if model else None
+    if model and model_hash is None:
+        return {"error": f"no device matches {model!r} — try find_devices."}
+    presets = _conn().list_model_presets(model_hash)
+    if model_hash is not None:
+        info = catalog.lookup(model_hash) or {}
+        return {"model": info.get("name", model), "model_hash": model_hash,
+                "count": len(presets),
+                "presets": [{"id": p["id"], "name": p["name"],
+                             "is_factory": p["is_factory"],
+                             "is_default": p["is_default"]}
+                            for p in presets[:limit]]}
+    by_model = {}
+    for p in presets:
+        by_model.setdefault(p["model_hash"], []).append(p["name"])
+    rows = sorted(by_model.items(), key=lambda kv: -len(kv[1]))[:limit]
+    return {"total_presets": len(presets), "models_with_presets": len(by_model),
+            "top": [{"model_hash": h,
+                     "model": (catalog.lookup(h) or {}).get("name", f"#{h}"),
+                     "count": len(names), "examples": names[:5]}
+                    for h, names in rows]}
+
+
+@mcp.tool()
+def load_device_preset(row: int, column: int, preset: str,
+                       model: str = "", is_factory: bool = True) -> dict:
+    """WRITE (CorOS 4.1+): load a device preset onto the block at (row, column),
+    replacing that block's parameter settings. `preset` is an id or name from
+    list_device_presets; `model` defaults to whatever block currently sits there.
+    Sent as a Grid UPDATE with update_type=MODEL_PRESET. Verifies by reading the
+    block back."""
+    gate = P.require("model_presets", "Device presets")
+    if gate:
+        return {"error": gate}
+    qc = _conn()
+    block = _block_at(qc, row, column)
+    if block is None:
+        return {"error": f"no block at row {row}, column {column}."}
+    model_hash = _resolve_model(model) if model else block["hash"]
+    if model_hash is None:
+        return {"error": f"no device matches {model!r}."}
+    choices = qc.list_model_presets(model_hash)
+    match = next((p for p in choices
+                  if p["id"] == str(preset)
+                  or p["name"].lower() == str(preset).lower()), None)
+    if match is None:
+        return {"error": f"{(catalog.lookup(model_hash) or {}).get('name', model_hash)} "
+                         f"has no device preset {preset!r}.",
+                "available": [p["name"] for p in choices[:20]]}
+    before = block["params"]
+    qc.load_model_preset(row, column, model_hash, match["id"],
+                         is_factory=match["is_factory"])
+    after = (_block_at(qc, row, column) or {}).get("params", {})
+    return {"loaded": match["name"], "id": match["id"],
+            "block": (catalog.lookup(model_hash) or {}).get("name"),
+            "row": row, "column": column,
+            "params_changed": before != after, "params": after}
+
+
+@mcp.tool()
+def list_settings_presets(target: str = "global_eq") -> dict:
+    """Global EQ / I/O Settings presets (CorOS 4.1+). `target` is 'global_eq' or
+    'io_settings'. These ride pseudo-models in the same device-preset index —
+    Global EQ is catalog hash 4004, I/O Settings 31000. Read-only."""
+    gate = P.require("model_presets", "Settings presets")
+    if gate:
+        return {"error": gate}
+    qc = _conn()
+    model_hash = qc.SETTINGS_MODELS.get(target)
+    if model_hash is None:
+        return {"error": f"target must be 'global_eq' or 'io_settings', not {target!r}."}
+    presets = qc.list_model_presets(model_hash)
+    return {"target": target, "model_hash": model_hash, "count": len(presets),
+            "presets": [{"id": p["id"], "name": p["name"],
+                         "is_factory": p["is_factory"], "is_default": p["is_default"]}
+                        for p in presets]}
+
+
+@mcp.tool()
+def load_settings_preset(target: str, preset: str, confirm: bool = False) -> dict:
+    """WRITE (CorOS 4.1+): apply a Global EQ or I/O Settings preset.
+
+    **This overwrites global device settings, not preset content** — it affects
+    every preset on the unit. `target='io_settings'` in particular rewrites the
+    hardware input levels, impedance and types, so it needs `confirm=True` and
+    the previous values are returned so they can be put back with `set_io_port`.
+    Global EQ is captured and returned the same way."""
+    gate = P.require("model_presets", "Settings presets")
+    if gate:
+        return {"error": gate}
+    qc = _conn()
+    if target not in qc.SETTINGS_MODELS:
+        return {"error": f"target must be 'global_eq' or 'io_settings', not {target!r}."}
+    choices = qc.list_model_presets(qc.SETTINGS_MODELS[target])
+    match = next((c for c in choices
+                  if c["id"] == str(preset)
+                  or c["name"].lower() == str(preset).lower()), None)
+    if match is None:
+        return {"error": f"no {target} preset {preset!r}.",
+                "available": [c["name"] for c in choices[:20]]}
+    if target == "io_settings" and "error" in _io_snapshot(qc):
+        return {"error": "refusing to load an I/O preset: the current settings "
+                         "could not be read, so there would be no way back."}
+    if target == "io_settings" and not confirm:
+        return {"error": "loading an I/O Settings preset rewrites the hardware "
+                         "input levels/impedance/type for every preset. Pass "
+                         "confirm=True if that is what you want.",
+                "would_load": match["name"]}
+    def snapshot():
+        if target == "io_settings":
+            return _io_snapshot(qc)
+        params, bypassed = qc.read_global_eq()
+        return {"global_eq": [[i, round(v, 6)] for i, v in params],
+                "bypassed": bypassed}
+
+    before = snapshot()
+    qc.load_settings_preset(target, match["id"], is_factory=match["is_factory"])
+    after = snapshot()
+    undo = ("set_global_eq(previous['global_eq'], previous['bypassed'])"
+            if target == "global_eq" else
+            "set_io_port for each entry in previous['in_ports']")
+    return {"loaded": match["name"], "target": target,
+            "changed": before != after, "previous": before,
+            "note": f"keep `previous` — undo with {undo}."}
+
+
+@mcp.tool()
+def set_global_eq(parameters: list, bypassed: bool = None) -> dict:
+    """WRITE: set the Global EQ parameters — the undo for load_settings_preset.
+
+    Global EQ is a **global** 5-band output EQ applied to every preset, not preset
+    content. `parameters` is a list of [index, value] pairs in the 0-27 layout
+    load_settings_preset returns as `previous['global_eq']` (five bands of
+    GAIN/FREQ/Q/TYPE/BYPASS, then OUTPUT and two EQ assignments), values
+    normalized 0-1."""
+    qc = _conn()
+    try:
+        pairs = [(int(i), float(v)) for i, v in parameters]
+    except (TypeError, ValueError):
+        return {"error": "parameters must be a list of [index, value] pairs."}
+    if not pairs:
+        return {"error": "nothing to set — pass at least one [index, value] pair."}
+    qc.write_global_eq(pairs, bypassed)
+    now, now_bypassed = qc.read_global_eq()
+    applied = dict(now)
+    return {"set": len(pairs), "bypassed": now_bypassed,
+            "matches_request": all(abs(applied.get(i, 0) - v) < 1e-4 for i, v in pairs),
+            "global_eq": [[i, round(v, 6)] for i, v in now]}
+
+
+def _io_snapshot(qc):
+    """The input-port fields an I/O preset overwrites, or an explicit failure.
+
+    This is the only record of what to restore after an irreversible I/O load, so
+    an empty read has to be visible rather than silently becoming `{}`.
+    """
+    io = qc.read_message("IOSettings")
+    if io is None or not io.HasField("settings"):
+        return {"error": "could not read I/O settings — nothing captured to undo with"}
+    return {"in_ports": [{"port": p.input_port_id, "level": round(p.level, 6),
+                          "impedance": round(p.input_zmode, 6),
+                          "type": round(p.input_type, 6),
+                          "ground_lift": round(p.ground_lift, 6)}
+                         for p in io.settings.in_port],
+            "xlr1_2_linked": io.xlr1_2_linked, "out3_4_linked": io.out3_4_linked}
+
+
+@mcp.tool()
+def set_io_port(kind: str, port: int, level: float = None, impedance: float = None,
+                input_type: float = None, ground_lift: float = None,
+                mute: bool = None) -> dict:
+    """WRITE: set hardware I/O port fields (`kind` 'in' or 'out'), normalized 0-1.
+
+    Only the arguments you pass are sent — and that matters: the device
+    **silently rejects a write carrying a full port record**, so this is also the
+    way to undo a `load_settings_preset('io_settings', …)` from its `previous`
+    snapshot. `input_type` is 0=Instrument, 1.0=Mic — measured against the app
+    on both combo inputs. It reads as 3-position in the protobuf, but 0.5 has
+    never been seen on a device and no Line setting is exposed."""
+    qc = _conn()
+    fields = {k: v for k, v in (("level", level), ("input_zmode", impedance),
+                                ("input_type", input_type),
+                                ("ground_lift", ground_lift), ("mute", mute))
+              if v is not None}
+    if not fields:
+        return {"error": "nothing to set — pass at least one field."}
+    try:
+        qc.set_io_port(kind, port, **fields)
+    except (QCError, AttributeError) as e:
+        return {"error": str(e)}
+    return {"set": fields, "kind": kind, "port": port, "now": _io_snapshot(qc)}
+
+
+@mcp.tool()
+def get_tempo() -> dict:
+    """Preset tempo and MIDI-clock status. CorOS 4.1 reports an incoming external
+    MIDI clock's tempo and whether it is out of the device's usable range —
+    useful when the QC is slaved to a DAW or drum machine. Read-only."""
+    qc = _conn()
+    out = {}
+    try:
+        tempo = qc.read_state("GlobalTempo")
+        values = [p.param_values[0].float_value for p in tempo.params
+                  if p.param_values]
+        out["tempo_params"] = [round(v, 4) for v in values]
+    except QCError:
+        out["tempo_params"] = None
+    settings = qc.read_state("GeneralSettings")
+    if P.supports("midi_clock_readout"):
+        out["external_midi_clock_bpm"] = round(
+            getattr(settings, "external_midi_clock_tempo", 0.0), 3)
+        out["external_midi_clock_out_of_range"] = bool(
+            getattr(settings, "external_midi_clock_out_of_range", False))
+        out["external_clock_present"] = out["external_midi_clock_bpm"] > 0
+    else:
+        out["note"] = P.require("midi_clock_readout", "External MIDI clock readout")
+    return out
+
+
+@mcp.tool()
+def save_device_preset(row: int, column: int, name: str,
+                       is_default: bool = False) -> dict:
+    """WRITE (CorOS 4.1+): save the block at (row, column)'s current settings as
+    a reusable **user device preset** (max 32 per device), so the same dialled-in
+    amp/drive/reverb can be recalled into any rig.
+
+    The device REFUSES a save whose parameters already match an existing preset
+    for that model ("Preset Conflict" in the app) — change something first, or
+    just load the existing preset instead."""
+    gate = P.require("model_presets", "Device presets")
+    if gate:
+        return {"error": gate}
+    qc = _conn()
+    block = _block_at(qc, row, column)
+    if block is None:
+        return {"error": f"no block at row {row}, column {column}."}
+    before = {p["id"] for p in qc.list_model_presets(block["hash"])}
+    created = qc.save_model_preset(row, column, name, block["hash"],
+                                   is_default=is_default)
+    if created is None:
+        after = [p for p in qc.list_model_presets(block["hash"])
+                 if p["id"] not in before]
+        if not after:
+            return {"error": "device refused the save — its parameters are "
+                             "already stored in an existing preset for this "
+                             "device. Tweak a parameter, or load that preset.",
+                    "block": (catalog.lookup(block["hash"]) or {}).get("name")}
+        created = after[0]
+    return {"saved": created["name"], "id": created["id"],
+            "block": (catalog.lookup(block["hash"]) or {}).get("name"),
+            "row": row, "column": column, "is_default": is_default}
+
+
+@mcp.tool()
+def delete_device_preset(preset: str, model: str) -> dict:
+    """WRITE (CorOS 4.1+): delete one of YOUR device presets. Factory presets
+    cannot be removed. `preset` is an id or name from list_device_presets."""
+    gate = P.require("model_presets", "Device presets")
+    if gate:
+        return {"error": gate}
+    model_hash = _resolve_model(model)
+    if model_hash is None:
+        return {"error": f"no device matches {model!r}."}
+    qc = _conn()
+    choices = qc.list_model_presets(model_hash)
+    match = next((p for p in choices if not p["is_factory"]
+                  and (p["id"] == str(preset)
+                       or p["name"].lower() == str(preset).lower())), None)
+    if match is None:
+        return {"error": f"no user preset {preset!r} on that device.",
+                "your_presets": [p["name"] for p in choices if not p["is_factory"]]}
+    qc.delete_model_preset(match["id"], model_hash)
+    left = [p["name"] for p in qc.list_model_presets(model_hash)
+            if not p["is_factory"]]
+    return {"deleted": match["name"], "gone": match["name"] not in left,
+            "your_presets_left": left}
+
+
+@mcp.tool()
+def assign_stomp(row: int, column: int, footswitch: str,
+                 kind: str = "primary", momentary: bool = False) -> dict:
+    """WRITE: bind a footswitch to a block, so it can be stomped live in Stomp
+    (or Hybrid) mode. `footswitch` is 'A'-'H' or 0-7.
+
+    A block holds ONE assignment per kind — assigning again moves it. `kind`
+    'secondary' is the CorOS 4.1 Dual Footswitch feature: a second function on
+    its own switch, for devices that have one (Vintage Digital, Aeons Reverb) —
+    such a block can hold PRIMARY and SECONDARY at once, on two switches. The
+    device does NOT check: it accepts 'secondary' on any block, and on one with
+    no second function the switch is simply consumed and does nothing, so only
+    use it where you know the device has one. `momentary=True` = active only
+    while held, otherwise latching. Verifies by reading the preset back."""
+    index = _stomp_index(footswitch)
+    if index is None:
+        return {"error": f"footswitch must be A-H or 0-7, not {footswitch!r}."}
+    if kind == "secondary" and not P.supports("dual_footswitch"):
+        return {"error": P.require("dual_footswitch", "Secondary footswitch assignments")}
+    qc = _conn()
+    if _block_at(qc, row, column) is None:
+        return {"error": f"no block at row {row}, column {column}."}
+    qc.assign_stomp(row, column, index, kind=kind, momentary=momentary)
+    return {"assigned": _switch_name(index), **_stomp_state(qc, row, column, index)}
+
+
+@mcp.tool()
+def unassign_stomp(row: int, column: int, footswitch: str) -> dict:
+    """WRITE: unbind a footswitch from a block. 'A'-'H' or 0-7."""
+    index = _stomp_index(footswitch)
+    if index is None:
+        return {"error": f"footswitch must be A-H or 0-7, not {footswitch!r}."}
+    qc = _conn()
+    qc.unassign_stomp(row, column, index)
+    return {"unassigned": _switch_name(index), **_stomp_state(qc, row, column, index)}
+
+
+def _switch_name(index):
+    return "ABCDEFGH"[index] if 0 <= index < 8 else index
+
+
+def _stomp_index(footswitch):
+    text = str(footswitch).strip().upper()
+    if text.isdigit() and 0 <= int(text) <= 7:
+        return int(text)
+    return "ABCDEFGH".index(text) if text in "ABCDEFGH" and len(text) == 1 else None
+
+
+def _stomp_state(qc, row, column, index):
+    """Assignments + momentary flags as the device now reports them."""
+    bp = qc.get_current_preset()
+    if bp is None:
+        return {"note": "could not read the preset back to verify"}
+    from . import preset as _preset
+    assignments = _preset.describe(bp)["stomp_assignments"]
+    momentary = dict(bp.stomp_is_momentary)
+    return {"assignments": [{**a, "footswitch": _switch_name(a["stomp_index"]),
+                             "momentary": bool(momentary.get(a["stomp_index"]))}
+                            for a in assignments],
+            "still_bound": any(a["row"] == row and a["column"] == column
+                               and a["stomp_index"] == index
+                               for a in assignments)}
+
+
+def _resolve_model(model):
+    """A block name or numeric hash -> model hash, or None if ambiguous."""
+    text = str(model).strip()
+    if text.isdigit():
+        return int(text)
+    hits = catalog.find(text)
+    exact = [m for m in hits if m["name"].lower() == text.lower()]
+    if exact:
+        return exact[0]["id"]
+    return hits[0]["id"] if len(hits) == 1 else None
+
+
+def _block_at(qc, row, column):
+    """{hash, params} for the block at a grid position, or None."""
+    bp = qc.get_current_preset()
+    if bp is None or row >= len(bp.chains):
+        return None
+    models = bp.chains[row].models
+    if column >= len(models) or not models[column].hash:
+        return None
+    m = models[column]
+    info = catalog.lookup(m.hash) or {}
+    cparams = info.get("params", [])
+    params = {}
+    for pos, prm in enumerate(m.params):
+        if prm.param_values and pos < len(cparams):
+            params[cparams[pos]["name"]] = round(
+                catalog.to_display(m.hash, pos, prm.param_values[0].float_value), 3)
+    return {"hash": m.hash, "params": params}
+
+
+@mcp.tool()
+def current_preset_position() -> dict:
+    """The currently loaded preset's pointer: {folder_key, position, is_factory}.
+    Read-only (SetlistPosition READ)."""
+    return _conn().get_setlist_position() or {"note": "no position reported"}
+
+
+# ---------------------------------------------------------------------------
+# Closed-loop protocol state verification, USB Reamp tone analysis & song rigs
+# ---------------------------------------------------------------------------
+@mcp.tool()
+def verify_preset_state(spec: dict, norm_tol: float = 0.025,
+                        strict_extra_blocks: bool = False) -> dict:
+    """READ-BACK VERIFICATION: read the live preset from Quad Cortex over USB-HID
+    and diff every chain's routing, splitters, blocks, parameters (display & norm),
+    and bypasses against `spec`. Returns {passed, checks_total, checks_passed,
+    mismatch_count, diffs, cpu}."""
+    from . import verify
+    return verify.verify_preset_state(
+        _conn(), spec, norm_tol=norm_tol, strict_extra_blocks=strict_extra_blocks,
+    )
+
+
+@mcp.tool()
+def build_and_verify_preset(spec: dict, clear: bool = True, auto_retry: bool = True,
+                            norm_tol: float = 0.025, run_audio_check: bool = False,
+                            riff: str = "probe") -> dict:
+    """WRITE + SELF-VERIFY: build a preset over USB-HID, read it back to verify
+    every block/routing/param landed on hardware (auto-retrying any dropped write),
+    and optionally run a live USB 5/6 Reamp acoustic check to confirm audio output."""
+    from . import verify
+    qc = _conn()
+    res = verify.build_and_verify(
+        qc, spec, clear=clear, auto_retry=auto_retry, norm_tol=norm_tol,
+    )
+    bp = qc.get_current_preset()
+    res["preset"] = _preset_summary(bp) if bp else None
+    if run_audio_check:
+        try:
+            from . import reamp_verify
+            res["audio_profile"] = reamp_verify.reamp_and_analyze(qc, riff=riff)
+        except Exception as e:
+            res["audio_profile"] = _audio_err(e)
+    return res
+
+
+@mcp.tool()
+def reamp_and_analyze(riff: str = "probe", di_path: str = "", row: int = -1,
+                      tail_s: float = 1.2, save_wav_path: str = "") -> dict:
+    """CLOSED-LOOP AUDIO SELF-CHECK: temporarily routes the live preset's input &
+    output to USB 5/6 (always restored in finally), plays a deterministic guitar DI
+    (`probe`, `chords`, `chug`, `lead`, `dynamics`, `sweep`, or custom `di_path`)
+    through the real Quad Cortex DSP, records the wet output, and returns a full
+    ToneProfile (7-band EQ, spectral centroid/brightness, gain/crest factor, reverb
+    tail/RT60, delay ms, stereo width, LUFS/true peak/clipping)."""
+    try:
+        from . import reamp_verify
+        return reamp_verify.reamp_and_analyze(
+            _conn(),
+            riff=riff,
+            di_path=di_path,
+            row=None if row < 0 else row,
+            tail_s=tail_s,
+            save_wav_path=save_wav_path,
+        )
+    except Exception as e:
+        return _audio_err(e)
+
+
+@mcp.tool()
+def analyze_reference_audio(path: str, start_s: float = 0.0,
+                            duration_s: float = 15.0) -> dict:
+    """ANALYZE A REFERENCE SONG / GUITAR CLIP (WAV/FLAC/MP3/M4A/OGG): extracts a
+    target ToneProfile (7-band EQ, gain stage, dynamics, reverb/delay, stereo width)
+    to guide signal chain design and closed-loop `reamp_and_compare` matching."""
+    try:
+        from . import reamp_verify
+        return reamp_verify.analyze_reference_audio(
+            path, start_s=start_s, duration_s=duration_s if duration_s > 0 else None,
+        )
+    except Exception as e:
+        return _audio_err(e)
+
+
+@mcp.tool()
+def reamp_and_compare(target_audio_path: str = "", target_profile: dict = None,
+                      riff: str = "chords", di_path: str = "",
+                      start_s: float = 0.0, duration_s: float = 15.0,
+                      row: int = -1, save_wav_path: str = "") -> dict:
+    """CLOSED-LOOP TONE MATCHING: reamps the live Quad Cortex preset over USB 5/6
+    and quantitatively compares it against a reference song/clip (`target_audio_path`)
+    or a `target_profile` dict (e.g. from `get_rig_archetype`). Returns a 0-100 match
+    score, band-by-band EQ diff (dB), gain/reverb/delay/stereo diffs, and prioritized
+    Quad Cortex parameter adjustment suggestions."""
+    try:
+        from . import reamp_verify
+        return reamp_verify.reamp_and_compare(
+            _conn(),
+            target_audio_path=target_audio_path,
+            target_profile=target_profile,
+            riff=riff,
+            di_path=di_path,
+            start_s=start_s,
+            duration_s=duration_s if duration_s > 0 else None,
+            row=None if row < 0 else row,
+            save_wav_path=save_wav_path,
+        )
+    except Exception as e:
+        return _audio_err(e)
+
+
+@mcp.tool()
+def suggest_rig_archetypes(query: str = "") -> list:
+    """SONG-TO-RIG BLUEPRINTS: search curated, catalog-verified Quad Cortex signal
+    chain archetypes by style, artist, or song keyword (e.g. 'bocchi', 'pink floyd',
+    'john mayer', 'metal', 'vox', 'clean', 'ambient')."""
+    from . import rig_planner
+    return rig_planner.list_archetypes(query=query)
+
+
+@mcp.tool()
+def get_rig_archetype(key: str) -> dict:
+    """Return the full ready-to-build `spec` (for `build_and_verify_preset`) and
+    `target_profile` (for `reamp_and_compare`) for a named rig archetype."""
+    from . import rig_planner
+    return rig_planner.get_archetype(key)
+
+
+def main() -> int:
+    """Run the Quad Cortex MCP server over stdio."""
+    mcp.run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

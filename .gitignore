@@ -1,0 +1,21 @@
+# Python / virtualenvs
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+
+# macOS / editor
+.DS_Store
+
+# Local interceptor build & runtime artifacts
+interceptor/interpose.dylib
+interceptor/CortexControl-instrumented.app/
+interceptor/entitlements.plist
+interceptor/hid_log.txt
+interceptor/catalog.json
+
+# Local audio captures
+*.wav
