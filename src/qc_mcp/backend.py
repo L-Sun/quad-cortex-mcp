@@ -5,6 +5,7 @@ The transport is written against one small interface — `open()`, `set_report()
 
   macOS    `iohid.IOHIDTransport`   IOKit HID via ctypes
   Windows  `winhid.WinHIDTransport` setupapi/hid.dll via ctypes
+  Linux    `linuxhid.LinuxHIDTransport` hidraw (direct mode only)
   either   `bridge.FifoBridge`      shares Cortex Control's live session
                                     (macOS only — it rides the DYLD interposer)
 
@@ -13,6 +14,8 @@ and `winhid` needs Win32 DLLs, so importing the wrong one is a hard error rather
 than an unused module.
 """
 from __future__ import annotations
+from collections import Counter
+from importlib import import_module
 import sys
 
 class BridgeError(Exception):
@@ -52,8 +55,37 @@ def not_found_error(vid, pids):
             "over USB and powered on?")
 
 
+def identify_devices(devices):
+    """Use a USB serial when it uniquely identifies a protocol interface."""
+    serial_ids = Counter((d["vid"], d["pid"], d.get("serial")) for d in devices)
+    identified = []
+    for device in devices:
+        vid, pid, serial = device["vid"], device["pid"], device.get("serial")
+        if serial and serial_ids[vid, pid, serial] == 1:
+            device_id = f"serial:{vid:04x}:{pid:04x}:{serial}"
+        else:
+            device_id = f"usb:{vid:04x}:{pid:04x}:{device['location']}"
+        identified.append(dict(device, device_id=device_id))
+    return identified
+
+
+def select_device(devices, device_id, vid, pids):
+    if device_id is not None:
+        matches = [d for d in devices if device_id == d["device_id"]]
+        if len(matches) == 1:
+            return matches[0]
+        raise RuntimeError(f"Quad Cortex device ID {device_id!r} is unavailable or ambiguous. "
+                           "List the connected devices and choose an available device ID.")
+    if not devices:
+        raise RuntimeError(not_found_error(vid, pids))
+    if len(devices) != 1:
+        raise RuntimeError("Multiple Quad Cortex devices found. List the connected devices "
+                           "and choose a device ID.")
+    return devices[0]
+
+
 #: Backends that can seize the device on their own, per platform.
-DIRECT_BACKENDS = {"darwin": "iohid", "win32": "winhid"}
+DIRECT_BACKENDS = {"darwin": "iohid", "win32": "winhid", "linux": "linuxhid"}
 
 #: Bridge mode = the MCP and Cortex Control both controlling the device at once.
 #: Both platforms can, by different means:
@@ -76,7 +108,7 @@ BRIDGE_ENDPOINTS = {
 def platform_name(platform=None):
     """A human label for error messages ('macOS', 'Windows', or the raw tag)."""
     p = platform or sys.platform
-    return {"darwin": "macOS", "win32": "Windows"}.get(p, p)
+    return {"darwin": "macOS", "win32": "Windows", "linux": "Linux"}.get(p, p)
 
 
 def direct_supported(platform=None):
@@ -85,6 +117,22 @@ def direct_supported(platform=None):
 
 def bridge_supported(platform=None):
     return (platform or sys.platform) in BRIDGE_PLATFORMS
+
+
+def list_devices():
+    """Discover Quad Cortex USB devices without opening a device session."""
+    name = DIRECT_BACKENDS.get(sys.platform)
+    if not name:
+        return []
+    module = import_module(f".{name}", __package__)
+    devices = module.protocol_devices(QC_VID, device_ids())
+    return sorted(({
+        "device_id": d["device_id"],
+        "model": device_name(d["pid"]),
+        "serial": d.get("serial") or None,
+        "vendor_id": d["vid"],
+        "product_id": d["pid"],
+    } for d in devices), key=lambda d: (d["model"], d["device_id"]))
 
 
 def open_bridge(**kwargs):
@@ -101,15 +149,17 @@ def open_bridge(**kwargs):
         "Use direct mode.")
 
 
-def open_hid(**kwargs):
+def open_hid(*, finish_cancellation=False, **kwargs):
     """Construct (don't open) the direct HID transport for this platform."""
     if sys.platform == "darwin":
         from .iohid import IOHIDTransport
         return IOHIDTransport(**kwargs)
     if sys.platform == "win32":
         from .winhid import WinHIDTransport
-        return WinHIDTransport(**kwargs)
+        return WinHIDTransport(finish_cancellation=finish_cancellation, **kwargs)
+    if sys.platform.startswith("linux"):
+        from .linuxhid import LinuxHIDTransport
+        return LinuxHIDTransport(**kwargs)
     raise RuntimeError(
         f"no HID backend for {sys.platform}: qc-mcp speaks to the Quad Cortex "
-        "on macOS (IOKit) and Windows (hid.dll). Linux would need a hidraw "
-        "backend implementing the same open/set_report/read_reports/close API.")
+        "on macOS (IOKit), Windows (hid.dll) and Linux (hidraw).")

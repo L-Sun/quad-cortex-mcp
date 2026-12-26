@@ -16,15 +16,26 @@ is_factory) via SetlistPosition — see transport.recall(). Captures/IRs are use
 referencing their file key (hash) as a block model in the grid.
 """
 
+import hashlib
+import os
+
 FILE_TYPE = {0: "presets", 1: "irs", 2: "captures"}
+
+
+def snapshot_path(device_id=None):
+    """The local directory snapshot for this physical device."""
+    path = os.environ.get("QC_CATALOG_JSON") or os.path.join(
+        os.path.dirname(__file__), "..", "..", "interceptor", "catalog.json")
+    if device_id is None:
+        return path
+    return f"{path}.{hashlib.sha256(device_id.encode()).hexdigest()}"
 
 
 def _file_dict(f, position):
     """One catalog entry. `position` is the file's slot, taken from its place in
-    the folder's array (whole-read indexing rule): in a READ
-    the array position IS the index and the `index` field itself is left 0. A
-    setlist is a fixed 256-slot table, empty slots included with a blank name, so
-    enumerating it gives the real recall position for every slot."""
+    the folder's array. A full setlist read is a dense 256-slot table, with blank
+    records for empty slots. The file index may be explicit or defaulted; table
+    position determines the recall slot for either encoding."""
     return {
         "index": position,
         "name": f.name,
@@ -32,6 +43,9 @@ def _file_dict(f, position):
         "cloud_id": getattr(f, "cloud_id", "") or "",
         "author": getattr(f, "author", "") or "",
         "version": getattr(f, "coros_version", "") or "",
+        # the file's own `version` field (not coros_version): for a capture "1" or "2",
+        # i.e. which block plays it - V1 (14000) or V2 (14001). See capture_version().
+        "file_version": getattr(f, "version", "") or "",
         "instrument": getattr(f, "instrument", 0),
         "is_readonly": getattr(f, "is_readonly", False),
         "date_ms": getattr(f, "date_ms_since_epoch", 0),
@@ -65,6 +79,26 @@ def structure_directory(file_msgs):
         out[cat] = sorted(folders.values(),
                           key=lambda d: (d["is_factory"], d["name"].lower()))
     return out
+
+
+def capture_version(file_entry):
+    """'v1' or 'v2': the Neural Capture block (14000 / 14001) a capture file belongs in,
+    from the file's `version` field: "1" = V1, "2" = V2 (CorOS 4.1.1). Anything else,
+    a missing field included, reads as 'v1'."""
+    return "v2" if str(file_entry.get("file_version", "")) == "2" else "v1"
+
+
+def find_capture(catalog, key):
+    """The catalog entry of the capture with this key, or None. A capture is listed in
+    several folders, and some list only its key (My Captures does: no name, no
+    version), so the entry that has a version wins."""
+    found = None
+    for _folder, f in iter_files(catalog, "captures"):
+        if f["key"] == key:
+            if f.get("file_version"):
+                return f
+            found = found or f
+    return found
 
 
 def iter_files(catalog, category):

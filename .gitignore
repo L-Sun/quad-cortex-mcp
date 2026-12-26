@@ -19,3 +19,4 @@ interceptor/catalog.json
 
 # Local audio captures
 *.wav
+!src/qc_mcp/recordings/*.wav

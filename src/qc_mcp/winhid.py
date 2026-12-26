@@ -27,9 +27,9 @@ import ctypes
 import re
 import sys
 import threading
-import time
 
-from .backend import QC_VID, device_ids, not_found_error
+from .backend import QC_VID, device_ids, select_device
+from .hidbuffer import HIDReportBuffer
 
 # Plain ctypes aliases rather than ctypes.wintypes: wintypes only imports on
 # Windows, and keeping this module importable everywhere lets the offline tests
@@ -298,6 +298,20 @@ def enumerate_devices(vid=None, pid=None):
     return out
 
 
+def protocol_devices(vid, pids, report_size=128):
+    want = report_size + 1
+    devices = []
+    for info in enumerate_devices(vid, pids):
+        path = info["path"].lower()
+        lengths = info.get("input_len"), info.get("output_len")
+        # MI_05 identifies the QC protocol collection if exclusive access blocks probing.
+        if lengths == (want, want) or (lengths == (0, 0) and "&mi_05" in path):
+            # The serial probe can fail while an exclusive session is open.
+            # The interface path is visible before and during that session.
+            devices.append(dict(info, device_id=f"usb:{info['vid']:04x}:{info['pid']:04x}:{path}"))
+    return devices
+
+
 class WinHIDTransport:
     """Drop-in for `iohid.IOHIDTransport` on Windows."""
 
@@ -307,12 +321,14 @@ class WinHIDTransport:
     #: reported 60 of them. Treat it as sent; judge writes by reading back.
     BENIGN_WRITE_CODES = frozenset({0, 31})
 
-    def __init__(self, vid=QC_VID, pid=None, report_size=128, seize=False):
+    def __init__(self, vid=QC_VID, pid=None, report_size=128, seize=False, *,
+                 finish_cancellation=False, device_id=None):
         self.vid = vid
         #: product ids to accept - the whole family unless the caller pinned one
         self.pids = device_ids(pid)
         #: which one we actually opened; filled in by open()
         self.pid = None
+        self.device_id = device_id
         self.report_size = report_size
         self.seize = seize
         self.path = None
@@ -320,27 +336,17 @@ class WinHIDTransport:
         self._h = None
         self._in_len = report_size + 1
         self._out_len = report_size + 1
-        self._rx_lock = threading.Lock()
-        self._rx = []          # (report_id, data) captured by the reader thread
+        self._rx = HIDReportBuffer()
         self._thread = None
         self._stop = threading.Event()
+        self._finish_cancellation = finish_cancellation
 
     # -- lifecycle --
     def open(self):
         _load()
-        cands = enumerate_devices(self.vid, self.pids)
-        if not cands:
-            raise RuntimeError(not_found_error(self.vid, self.pids))
-        # The QC exposes several collections; the protocol one is the collection
-        # whose reports are report_size+1 long. Fall back to the first match so a
-        # device that reports odd caps — or one we couldn't probe because it's
-        # busy (input_len 0) — still gets a chance to produce a real error.
+        chosen = select_device(protocol_devices(self.vid, self.pids, self.report_size),
+                               self.device_id, self.vid, self.pids)
         want = self.report_size + 1
-        # With two models attached, enumeration order decides which unit we get.
-        # Rank by self.pids order first so the choice is the same every run and
-        # matches iohid and the launcher's probe.
-        cands.sort(key=lambda c: self.pids.index(c["pid"]))
-        chosen = next((c for c in cands if c["input_len"] == want), cands[0])
         self.path = chosen["path"]
         self.pid = chosen["pid"]
         self._in_len = chosen["input_len"] or want
@@ -358,6 +364,7 @@ class WinHIDTransport:
                     f"[CreateFile error {code}]")
             raise RuntimeError(f"CreateFile on {self.path} failed ({code})")
         self._h = h
+        self.device_id = chosen["device_id"]
         self.exclusive = share == 0
         # 32 is the default and the catalog dump blows straight through it.
         _hid.HidD_SetNumInputBuffers(self._h, 512)
@@ -389,8 +396,7 @@ class WinHIDTransport:
                 n = nread.value
                 if n:
                     data = buf.raw[:n]
-                    with self._rx_lock:
-                        self._rx.append((data[0], data))
+                    self._rx.append(data[0], data)
         finally:
             _k32.CancelIoEx(h, ctypes.byref(ovl))
             _k32.CloseHandle(ovl.hEvent)
@@ -403,16 +409,25 @@ class WinHIDTransport:
                 return bool(_k32.GetOverlappedResult(
                     h, ctypes.byref(ovl), ctypes.byref(nread), 0))
             if w != WAIT_TIMEOUT:
-                return False
-        _k32.CancelIoEx(h, ctypes.byref(ovl))
+                if not self._finish_cancellation:
+                    return False
+                break
+        self._cancel_pending(h, ovl, nread)
         return False
+
+    def _cancel_pending(self, h, ovl, transferred):
+        _k32.CancelIoEx(h, ctypes.byref(ovl))
+        if self._finish_cancellation:
+            # CancelIoEx only requests cancellation. Keep the event, buffer
+            # and OVERLAPPED alive until Windows completes it. The standalone
+            # direct worker bounds the caller's wait independently.
+            _k32.GetOverlappedResult(h, ctypes.byref(ovl), ctypes.byref(transferred), 1)
 
     # -- io --
     def set_report(self, report_id, data, include_id=False):
         """data = the chunk bytes [chunkLen][flags][payload] (report_size long).
 
-        Returns 0 on success, else the Win32 error — like IOKit's IOReturn, and
-        like it, nothing upstream treats a non-zero as fatal.
+        Returns 0 on success, else the Win32 error, like IOKit's IOReturn.
         """
         if self._h is None:
             raise RuntimeError("write on a closed device")
@@ -432,7 +447,7 @@ class WinHIDTransport:
                 if code != ERROR_IO_PENDING:
                     return code
                 if _k32.WaitForSingleObject(ovl.hEvent, 2000) != WAIT_OBJECT_0:
-                    _k32.CancelIoEx(self._h, ctypes.byref(ovl))
+                    self._cancel_pending(self._h, ovl, written)
                     return WAIT_TIMEOUT
                 if not _k32.GetOverlappedResult(self._h, ctypes.byref(ovl),
                                                 ctypes.byref(written), 0):
@@ -444,12 +459,7 @@ class WinHIDTransport:
     def read_reports(self, timeout=0.1):
         """Return (and clear) reports captured by the reader thread. `timeout`
         lets callers wait a little for more data to arrive."""
-        if timeout:
-            time.sleep(timeout)
-        with self._rx_lock:
-            out = self._rx[:]
-            self._rx.clear()
-        return out
+        return self._rx.read_reports(timeout)
 
     def close(self):
         self._stop.set()
@@ -458,5 +468,8 @@ class WinHIDTransport:
             _k32.CancelIoEx(h, None)        # unblock the reader's pending read
             if self._thread:
                 self._thread.join(timeout=1.5)
+                if self._finish_cancellation and self._thread.is_alive():
+                    self._h = h
+                    raise RuntimeError("Windows HID input cancellation is still pending")
             _k32.CloseHandle(h)
         self._thread = None

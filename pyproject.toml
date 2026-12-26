@@ -1,13 +1,16 @@
 [project]
 name = "quad-cortex-mcp"
-version = "0.3.0"
-description = "Protocol-level MCP server for Neural DSP Quad Cortex with state read-back verification, USB Reamp acoustic tone analysis, and closed-loop song-to-rig matching"
+version = "0.4.0"
+description = "Protocol-level MCP server for Neural DSP Quad Cortex (CorOS 4.0–4.2) with state read-back verification, USB Reamp acoustic tone analysis, and closed-loop song-to-rig matching"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
 dependencies = [
     "mcp>=1.2",
     "protobuf>=5.0",
+    "keyring>=25.6,<26",
+    "cryptography>=44",
+    "certifi; sys_platform == 'darwin'",
     "numpy>=1.26",
     "scipy>=1.11",
     "sounddevice>=0.5",
@@ -16,6 +19,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+midi = [
+    "python-rtmidi>=1.5",
+    "mido>=1.3",
+]
 dev = [
     "pytest>=8.0",
 ]
@@ -35,7 +42,7 @@ package-dir = {"" = "src"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-qc_mcp = ["descriptors/*.pb", "ModelRepo.xml"]
+qc_mcp = ["recordings/*.wav", "descriptors/*.pb", "qc_descriptors.pb", "ModelRepo*.xml", "ModuleStats-4.2.pb"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -1,13 +1,13 @@
 # quad-cortex-mcp
 
-Protocol-level MCP server for **Neural DSP Quad Cortex** (CorOS 4.0 & 4.1) — zero GUI automation.
+Protocol-level MCP server for **Neural DSP Quad Cortex** (CorOS 4.0, 4.1 & 4.2) — zero GUI automation.
 
 Speaks the Quad Cortex **USB-HID / Protobuf** protocol directly (or via a macOS HID bridge alongside Cortex Control) and uses **USB Audio 5/6 Reamp** for closed-loop loudness leveling and acoustic tone verification.
 
 ## Core Capabilities
 
 1. **Pure Protocol Control (USB-HID / Protobuf)**
-   - Read and write presets, 4×8 signal grid, splitters/mixers, lane routing, per-scene parameters & bypasses, stomp/expression assignments, I/O settings, Global EQ, device presets (CorOS 4.1+), and the on-device directory (633 built-in models + user Captures & IRs).
+   - Read and write presets, 4×8 signal grid, splitters/mixers, lane routing, per-scene parameters & bypasses, stomp/expression assignments, I/O settings, Global EQ, device presets (CorOS 4.1+), MIDI settings / Relative CC / Grid MIDI / Preset MIDI Out / Main Menu / DSP telemetry (CorOS 4.2+), and the on-device directory (651 built-in models + user Captures & IRs).
    - **Direct mode** (exclusive USB-HID on macOS & Windows; close Cortex Control first) and **Bridge mode** (macOS DYLD HID interposer in `interceptor/` or shared HID handle on Windows so Cortex Control stays live-synced).
 
 2. **Protocol-Level Read-Back Verification (`verify.py`)**
@@ -73,4 +73,4 @@ interceptor/run-bridge.sh &
 
 This is an **unofficial**, community reverse-engineering project not affiliated with or endorsed by Neural DSP Technologies Oy. It communicates with hardware over an undocumented protocol — use at your own risk.
 
-Protocol framing, CorOS 4.0/4.1 protobuf descriptors, `ModelRepo.xml` catalog tapers, HID backends, and USB Audio 5/6 reamp patterns are adapted from [lexasoft123/qc-mcp](https://github.com/lexasoft123/qc-mcp) (MIT), with reference to [stokes-audio/pyquadcortex](https://github.com/stokes-audio/pyquadcortex).
+Protocol framing, CorOS 4.0–4.2 protobuf descriptors, `ModelRepo.xml` catalog tapers, HID backends, and USB Audio 5/6 reamp patterns are adapted from [lexasoft123/qc-mcp](https://github.com/lexasoft123/qc-mcp) (MIT), with reference to [stokes-audio/pyquadcortex](https://github.com/stokes-audio/pyquadcortex).

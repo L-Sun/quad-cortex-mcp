@@ -1,5 +1,5 @@
 """Quad Cortex control protocol: protobuf messages over chunked 128-byte HID
-reports (reverse-engineered from Cortex Control).
+reports. Reverse-engineered from Cortex Control; see PROTOCOL.md.
 
 Layer stack (host <-> QC):
   report  = [reportId][chunkLen][flags][payload...]      (128 data bytes)
@@ -48,8 +48,9 @@ NAME_TO_CMD = {v: k for k, v in COMMANDS.items()}
 
 # --- protocol versions -----------------------------------------------------
 # The QC's wire schema changes between CorOS releases, so we ship one descriptor
-# set per *generation* (major.minor) and pick from the connected firmware.
-PROTOCOL_VERSIONS = ("4.0", "4.1")   # oldest -> newest
+# set per *generation* (major.minor) and pick from the connected firmware. Add a
+# generation with `tools/build_descriptors.py build <gen>`; see PROTOCOL.md 12.
+PROTOCOL_VERSIONS = ("4.0", "4.1", "4.2")   # oldest -> newest
 LATEST_VERSION = PROTOCOL_VERSIONS[-1]
 
 # Commands that only exist from a given generation on.
@@ -62,6 +63,10 @@ FEATURES = {
     "dual_footswitch":    "4.1",  # StompModeAssignment.type PRIMARY/SECONDARY
     "favorites_by_type":  "4.1",  # RecentsFavorites split preset/IR/capture
     "midi_clock_readout": "4.1",  # GeneralSettings.external_midi_clock_tempo
+    "midi_settings":      "4.2",
+    "relative_cc":        "4.2",
+    "grid_midi":          "4.2",
+    "menu_shortcuts":     "4.2",
 }
 
 _active_version = LATEST_VERSION
@@ -71,7 +76,8 @@ def parse_version(text):
     """'4.1.0' / 'v4.1' / (4, 1) -> comparable tuple. Unparseable -> ()."""
     if isinstance(text, (tuple, list)):
         return tuple(int(x) for x in text)
-    return tuple(int(n) for n in re.findall(r"\d+", str(text or ""))[:3])
+    match = re.fullmatch(r"[vV]?(\d+(?:\.\d+){0,2})", str(text or "").strip())
+    return tuple(map(int, match[1].split("."))) if match else ()
 
 
 def generation(firmware):

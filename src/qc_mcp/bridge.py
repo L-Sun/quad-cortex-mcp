@@ -23,7 +23,9 @@ restarts across multiple sessions):
   (e.g. Cortex Control was relaunched).
 """
 from __future__ import annotations
+import errno
 import os
+import stat
 import threading
 import time
 
@@ -37,10 +39,8 @@ except ImportError as exc:      # no POSIX FIFOs: see backend.BRIDGE_PLATFORMS
 INJECT_PATH = os.environ.get("QC_INJECT", "/tmp/qc_inject")
 OUT_PATH = os.environ.get("QC_OUT", "/tmp/qc_in")
 
-_RX_CAP = 20000          # keep the last N device->host reports if the consumer stalls
-
-
-from .backend import BridgeError      # re-exported: `from .bridge import BridgeError` still works
+from .backend import BridgeError, list_devices
+from .hidbuffer import HIDReportBuffer
 
 
 class FifoBridge:
@@ -51,11 +51,51 @@ class FifoBridge:
         self.out_path = out_path
         self._inject_fd = -1
         self._out_fd = -1
-        self._rx = []                      # list of (report_id, data)
-        self._rx_lock = threading.Lock()
+        self._reader_lock = -1
+        self._rx = HIDReportBuffer()
         self._fd_lock = threading.Lock()   # guards (re)opening fds
         self._stop = None
         self._thread = None
+        self._device_id = None
+
+    def _check_device(self):
+        devices = list_devices()
+        if len(devices) > 1:
+            raise BridgeError("Cortex Control bridge requires a single connected Quad Cortex")
+        current = devices[0]["device_id"] if devices else None
+        if self._device_id is not None and current != self._device_id:
+            raise BridgeError("Cortex Control's USB device changed; reconnect the bridge")
+        self._device_id = current
+
+    def cached_version(self, timeout=2.5):
+        """Sanitized Version observed during Cortex Control's own handshake.
+
+        A Version READ rotates comms_version: sending another behind the app's
+        back breaks its encrypted cloud channel. Identity comes from the local
+        interposer cache instead. Never fall back to a device Version request.
+        """
+        deadline = time.monotonic() + timeout
+        path = os.fspath(self.out_path) + ".identity"
+        while True:
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+                with os.fdopen(fd, "rb") as cache:
+                    info = os.fstat(cache.fileno())
+                    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                        raise ValueError("identity cache is not owner-private")
+                    data = cache.read(8193)
+                header, payload = data.split(b"\n", 1)
+                magic, pid_text = header.split()
+                pid = int(pid_text)
+                if magic != b"QC_IDENTITY_V1" or pid <= 0 or not payload or len(data) > 8192:
+                    raise ValueError("invalid identity cache")
+                os.kill(pid, 0)  # reject stale metadata left after the app exits
+                return payload
+            except (OSError, ValueError):
+                if time.monotonic() >= deadline:
+                    raise BridgeError("bridge identity unavailable; rebuild the interposer and wait "
+                                      "for Cortex Control to finish connecting") from None
+                time.sleep(min(0.05, max(0, deadline - time.monotonic())))
 
     # -- fd (re)open helpers ------------------------------------------------
     def _open_out(self):
@@ -98,10 +138,41 @@ class FifoBridge:
 
     # -- lifecycle ----------------------------------------------------------
     def open(self, connect_timeout=5.0):
+        self._check_device()
         if not (os.path.exists(self.inject_path) and os.path.exists(self.out_path)):
             raise BridgeError(
                 "bridge FIFOs not found — launch the instrumented Cortex Control "
                 "first (interceptor/run-bridge.sh).")
+        try:
+            if self._reader_lock < 0:
+                self._claim_reader()
+            return self._connect(connect_timeout)
+        except BaseException:
+            self.close()
+            raise
+
+    def _claim_reader(self):
+        # Keep a stable lock across FIFO reopens. The probe also catches older clients.
+        busy = ("Cortex Control bridge already has a reader. Attach to the "
+                "running qc-mcp daemon or disconnect the other bridge client.")
+        try:
+            self._reader_lock = os.open(os.fspath(self.out_path) + ".lock",
+                                        os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            fcntl.flock(self._reader_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise BridgeError(busy) from exc
+        except OSError as exc:
+            raise BridgeError(f"cannot lock bridge reader: {exc}") from exc
+        try:
+            probe = os.open(self.out_path, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        except OSError as exc:
+            if exc.errno != errno.ENXIO:
+                raise BridgeError(f"cannot check bridge reader: {exc}") from exc
+        else:
+            os.close(probe)
+            raise BridgeError(busy)
+
+    def _connect(self, connect_timeout):
         # inject (writer): retry until the interposer is reading (ENXIO = no reader yet).
         deadline = time.time() + connect_timeout
         while time.time() < deadline and not self._open_inject():
@@ -169,10 +240,7 @@ class FifoBridge:
                 report = buf[2:2 + ln]
                 buf = buf[2 + ln:]
                 report_id = report[0] if report else 0
-                with self._rx_lock:
-                    self._rx.append((report_id, report))
-                    if len(self._rx) > _RX_CAP:
-                        del self._rx[:len(self._rx) - _RX_CAP]
+                self._rx.append(report_id, report)
 
     def set_report(self, report_id, data, include_id=False):
         buf = bytes(data)
@@ -181,6 +249,14 @@ class FifoBridge:
         if len(buf) < 129:
             buf = buf + b"\x00" * (129 - len(buf))
         buf = buf[:129]
+        # Defense in depth for old/attached clients bypassing cached read_state.
+        length = buf[1]
+        if buf[2] == 0xc0 and 8 <= length <= 126:
+            command = int.from_bytes(buf[3 + length - 8:3 + length - 6], "little")
+            if command == 10:
+                raise BridgeError("Version requests rekey Cortex Control's cloud session; "
+                                  "use cached_version() in bridge mode")
+        self._check_device()
         for attempt in (0, 1):            # reopen + retry once if the pipe went stale
             if self._inject_fd < 0 and not self._reopen_inject_briefly():
                 continue
@@ -204,16 +280,13 @@ class FifoBridge:
 
     def read_reports(self, timeout=0.1):
         self._ensure_alive()              # revive a dead reader before waiting
-        if timeout:
-            time.sleep(timeout)
-        with self._rx_lock:
-            out = self._rx[:]
-            self._rx.clear()
-        return out
+        return self._rx.read_reports(timeout)
 
     def reopen(self):
         """Force a fresh reader connection (both fds + reader thread). Cheap health
         recovery the transport can call without a full close/open."""
+        if self._reader_lock < 0:
+            raise BridgeError("bridge is closed")
         self._open_out()
         self._reopen_inject_briefly()
         self._ensure_alive()
@@ -225,10 +298,10 @@ class FifoBridge:
             self._thread.join(timeout=0.5)   # let the reader exit its select first
             self._thread = None
         with self._fd_lock:
-            for fd in (self._inject_fd, self._out_fd):
+            for fd in (self._inject_fd, self._out_fd, self._reader_lock):
                 if fd >= 0:
                     try:
                         os.close(fd)
                     except OSError:
                         pass
-            self._inject_fd = self._out_fd = -1
+            self._inject_fd = self._out_fd = self._reader_lock = -1
